@@ -23,5 +23,39 @@ jobs:
         with:
           python-version: '3.13'
           architecture: x64
-      - name: Test the distributed ZIP, Windows ACLs and installation retries
-        run: python -I -B -X utf8 -m unittest discover -s tests -p "test_windows*.py" -v
+      - name: Run installation checks as a standard Windows user
+        shell: pwsh
+        env:
+          RUNNER_KIND: ${{ runner.environment }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_KIND -ne 'github-hosted') { throw 'Requires an ephemeral GitHub-hosted VM.' }
+          $python = (Get-Command python.exe).Source
+          $name = 'wb' + [guid]::NewGuid().ToString('N').Substring(0, 12)
+          $secret = ConvertTo-SecureString ('Wb7!' + [guid]::NewGuid().ToString('N')) -AsPlainText -Force
+          $user = New-LocalUser -Name $name -Password $secret -AccountExpires (Get-Date).AddHours(1)
+          try {
+            $group = Get-LocalGroup -SID 'S-1-5-32-545'
+            if (!(Get-LocalGroupMember -Group $group | Where-Object { $_.SID -eq $user.SID })) {
+              Add-LocalGroupMember -Group $group -Member $user
+            }
+            $credential = [pscredential]::new("$env:COMPUTERNAME\$name", $secret)
+            $params = @{
+              FilePath = $python
+              WorkingDirectory = $env:GITHUB_WORKSPACE
+              Credential = $credential
+              LoadUserProfile = $true
+              PassThru = $true
+              Wait = $true
+              RedirectStandardOutput = Join-Path $env:RUNNER_TEMP 'wb.out'
+              RedirectStandardError = Join-Path $env:RUNNER_TEMP 'wb.err'
+            }
+            foreach ($command in @('windows\app\install.py check', '-m unittest discover -s tests -p test_windows*.py -v')) {
+              $process = Start-Process @params -ArgumentList "-I -B -X utf8 $command"
+              Get-Content $params.RedirectStandardOutput, $params.RedirectStandardError -Encoding utf8
+              if ($process.ExitCode -ne 0) { throw "Failed with exit code $($process.ExitCode)" }
+            }
+          } finally {
+            Remove-LocalUser -SID $user.SID
+            $secret.Dispose()
+          }

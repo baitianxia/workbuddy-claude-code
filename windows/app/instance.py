@@ -128,39 +128,62 @@ def existing(home,show=True):
 
 
 @contextmanager
-def shutdown(home,port_free,timeout=30):
-    """After confirmation only, stop this panel and exclude launches until cleanup ends.
+def maintenance(home):
+    """Serialize setup and removal before either changes the installation."""
+    with _Event(home,'Removing',create=True) as guard:
+        if not guard.owner:
+            raise RuntimeError('另一个安装或卸载窗口正在处理，请等它完成后再试。')
+        yield
 
-    Never terminate a PID or signal an arbitrary listener on port 18468.
-    The legacy panel event is also held throughout deletion to exclude v45.
-    """
+
+@contextmanager
+def shutdown(home,port_free,timeout=30):
+    """Uninstall has already obtained consent."""
+    with maintenance(home), pause_panel(home,port_free,timeout):
+        yield
+
+
+@contextmanager
+def pause_panel(home,port_free,timeout=30,*,before_stop=None):
+    """Inside maintenance, stop only our panel and hold its event to exclude v45."""
     deadline=time.monotonic()+timeout
     # A concurrent new panel can still be constructing its stop event.
     probe_until=min(deadline,time.monotonic()+.4)
     requested=False
-    with _Event(home,'Removing',create=True) as guard:
-        if not guard.owner:raise RuntimeError('另一卸载窗口正在处理，请稍后重试。')
-        while True:
-            with _Event(home,'Panel',create=True) as panel:
-                if panel.owner:
-                    while not port_free():
-                        if time.monotonic()>=deadline:
-                            raise RuntimeError('18468 仍被占用，请先退出旧版桥接或检查其他程序。未删除文件。')
-                        time.sleep(.1)
-                    yield
-                    return
-                if not requested:
-                    with _Event(home,'Stop') as stop:
-                        if stop.handle:
-                            stop.signal()
-                            requested=True
-                        elif time.monotonic()>=probe_until:
-                            # Version 45 only supports restoring its control panel.
-                            panel.signal()
+    manual=False
+    while True:
+        with _Event(home,'Panel',create=True) as panel:
+            if panel.owner:
+                while not port_free():
+                    if (before_stop and not requested) or time.monotonic()>=deadline:
+                        raise RuntimeError('18468 仍被占用，请先退出旧版桥接或检查其他程序。')
+                    time.sleep(.1)
+                yield True
+                return
+            if not requested:
+                with _Event(home,'Stop') as stop:
+                    if stop.handle:
+                        # Hold the specific panel and stop handles while the user
+                        # decides. No other panel can take their place meanwhile.
+                        if before_stop:
+                            if not before_stop():
+                                yield False
+                                return
+                            deadline=time.monotonic()+timeout
+                        stop.signal()
+                        requested=True
+                    elif time.monotonic()>=probe_until:
+                        # Version 45 only supports restoring its control panel.
+                        panel.signal()
+                        if not before_stop:
                             raise RuntimeError('请在旧版面板点击「退出」，再重新卸载。未删除文件。')
-            if time.monotonic()>=deadline:
-                raise RuntimeError('等待桥接退出超时，请稍后重试。未删除文件。')
-            time.sleep(.1)
+                        print('请在旧版面板点击「退出」。安装窗口将等待两分钟，退出后自动继续。',flush=True)
+                        requested=manual=True
+                        deadline=time.monotonic()+120
+        if time.monotonic()>=deadline:
+            if manual:raise RuntimeError('旧版面板仍在运行，请点击「退出」后重新安装。')
+            raise RuntimeError('等待桥接退出超时，请稍后重试。')
+        time.sleep(.1)
 
 
 def launch(home,release,hidden=False):

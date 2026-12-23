@@ -93,7 +93,7 @@ def probe_storage(fs,home):
 
 def prepare(mode,home):
     if mode in ('setup','check') and BUNDLE!=home:
-        print('WorkBuddy × Claude Code  |  Windows 试用版 48\n正在校验安装包…',flush=True)
+        print('WorkBuddy × Claude Code  |  Windows 试用版 49\n正在校验安装包…',flush=True)
         code=review(BUNDLE)
         print('安装包校验通过。正在检查安装目录和文件权限…',flush=True)
         fs=verified_module(BUNDLE,code)
@@ -282,6 +282,36 @@ def addons(home):
         else:reason='离线组件未通过加载检查。请确认使用标准 x64 Python 3.12 至 3.14。'
         print('[WB-MEDIA] '+reason+' 文本对话仍然可用。')
         return False
+def setup(home,release,ipc,bridge):
+    checked=False
+
+    def check():
+        nonlocal checked
+        packages(home)
+        print('正在检查 Claude Code 版本、卡片协议和文件权限，不发送对话…',flush=True)
+        bridge.offline(home)
+        checked=True
+
+    def confirm():
+        print('检测到本用户的桥接面板。退出会中断尚未完成的任务和审批。',flush=True)
+        if not yes('退出旧桥接并继续安装？回车取消安装，保持旧桥接运行。'):
+            return False
+        # Leave the existing panel running if the new CLI or installation fails preflight.
+        check()
+        print('正在等待旧桥接退出…',flush=True)
+        return True
+
+    with ipc.pause_panel(home,bridge.port_free,before_stop=confirm) as ready:
+        if not ready:
+            print('已取消安装，原版本继续运行。',flush=True)
+            return False
+        if not checked:check()
+        addons(home)
+        bridge.key(home)
+        activate(home,release)
+    print('已安装至 '+str(home)+'。以后双击 02-Start.cmd 即可。',flush=True)
+    return True
+
 def execute(child=None,hidden=False):
     mode,=sys.argv[1:]
     if mode not in ('setup','start','check','rollback','background'):raise ValueError('无效的启动方式。')
@@ -289,6 +319,24 @@ def execute(child=None,hidden=False):
     if ctypes.windll.shell32.IsUserAnAdmin():raise RuntimeError('请用普通用户双击启动，勿使用管理员权限。')
     root=Path(os.environ['LOCALAPPDATA'])
     if not root.is_absolute() or root.resolve()!=root or not re.fullmatch('[A-Za-z]:',root.drive):raise ValueError('本地应用目录不可用。')
+    home=root/'WBClaude'
+    if mode=='setup' and not child:
+        # A concurrent uninstaller holds the Panel event even after the process
+        # exits. Acquire the shared guard before creating any release files.
+        src=selected(home,settings(home)) if BUNDLE==home else BUNDLE
+        ipc=verified_module(src,review(src),'instance')
+        with ipc.maintenance(home):
+            try:mkdir(home)
+            except PermissionError as exc:raise permission_error('创建安装目录 WBClaude',exc) from None
+            release,_=prepare(mode,home)
+            os.chdir(Path(os.environ['SystemRoot'])/'System32')
+            sys.path.insert(0,str(release/'app'))
+            import bridge,winfs
+            load_cli_path(home,winfs)
+            if not setup(home,release,ipc,bridge):return
+        # A launch while holding the guard would immediately exit.
+        ipc.launch(home,release)
+        return
     try:home=mkdir(root/'WBClaude')
     except PermissionError as exc:raise permission_error('创建安装目录 WBClaude',exc) from None
     prepared=prepare(mode,home)
@@ -300,8 +348,8 @@ def execute(child=None,hidden=False):
     ipc=None
     if 'app/instance.py' in json.loads((owner/'manifest.json').read_bytes()):
         ipc=verified_module(owner,owner.name,'instance')
-    if ipc and not child and mode!='check' and ipc.existing(home,show=mode!='background'):
-        if mode in ('setup','rollback'):
+    if ipc and not child and mode in ('start','background','rollback') and ipc.existing(home,show=mode!='background'):
+        if mode=='rollback':
             raise RuntimeError('请在已打开的面板点击「退出」，再重新运行。')
         return
     os.chdir(Path(os.environ['SystemRoot'])/'System32' if child else home)
@@ -315,15 +363,6 @@ def execute(child=None,hidden=False):
             activate(home,release)
             print(r'切换完成，请运行 %LOCALAPPDATA%\WBClaude\02-Start.cmd。')
         return
-    if mode=='setup':
-        if not bridge.port_free():raise RuntimeError('18468 已被使用。请先关闭已启动的桥接，再运行安装。')
-        packages(home)
-        print('正在检查 Claude Code 版本、卡片协议和文件权限，不发送对话…',flush=True)
-        bridge.offline(home)
-        addons(home)
-        bridge.key(home)
-        activate(home,release)
-        print('已安装至 '+str(home)+'。以后双击 02-Start.cmd 即可。',flush=True)
     if mode=='check':
         import preflight
         preflight.check(home)

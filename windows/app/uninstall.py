@@ -200,12 +200,12 @@ def run(home, fs, ipc, port_free):
     print('不会卸载其他软件，也不会删除项目、WorkBuddy 设置和 Claude Code 自己的会话。')
     choice = input('选择 1 或 2，直接回车取消  ').strip()
     if choice not in ('1', '2'):
-        print('已取消。')
+        print('已取消卸载，未发送退出请求。')
         return False
     purge = choice == '2'
     label = '彻底卸载并删除桥接数据' if purge else '普通卸载并保留桥接数据'
     if input('将停止桥接并中断当前任务。确认'+label+'吗？ [y/N]  ').strip().lower() not in ('y', 'yes'):
-        print('已取消。')
+        print('已取消卸载，未发送退出请求。')
         return False
     print('正在等待本用户的桥接退出…', flush=True)
     with ipc.shutdown(home, port_free):
@@ -232,7 +232,7 @@ def run(home, fs, ipc, port_free):
                 home.rmdir()
         elif purge or left.difference((*DATA, RETAINED)):
             print('已保留未识别的文件，请自行检查安装目录。')
-    print('已完成'+label+'。')
+    print('已完成'+label+'。本用户的桥接已停止，18468 端口已释放。')
     if purge:
         print('如不再使用，可在 WorkBuddy 设置中移除自定义模型。')
     return True

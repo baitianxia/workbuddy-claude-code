@@ -5,7 +5,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 WINDOWS = Path(__file__).resolve().parents[1] / 'windows'
 sys.path.insert(0, str(WINDOWS / 'app'))
@@ -70,7 +70,7 @@ class Shutdown(unittest.TestCase):
                 self.assertEqual(wait.call_count, 2)
                 with instance.PanelEvent(self.home, create=True) as duplicate:
                     self.assertFalse(duplicate.owner)
-                with self.assertRaisesRegex(RuntimeError, '另一卸载窗口'):
+                with self.assertRaisesRegex(RuntimeError, '安装或卸载窗口'):
                     with instance.shutdown(self.home, lambda: True):
                         self.fail('second uninstaller was allowed to run')
             self.assertFalse(other.stop_requested())
@@ -109,6 +109,84 @@ class Shutdown(unittest.TestCase):
         with instance.shutdown(self.home, lambda: True):
             self.assertTrue(instance.existing(self.home, show=False))
         self.assertFalse(instance.existing(self.home))
+
+    def upgrade(self, bridge):
+        with instance.maintenance(self.home):
+            return install.setup(self.home, self.home/'new', instance, bridge)
+
+    def test_removal_guard_is_not_a_live_panel(self):
+        with instance.shutdown(self.home, lambda: True), patch('builtins.input') as prompt:
+            # A legacy installer would interpret this event as a running panel.
+            self.assertTrue(instance.existing(self.home, show=False))
+            with self.assertRaisesRegex(RuntimeError, '安装或卸载窗口'):
+                self.upgrade(Mock())
+            prompt.assert_not_called()
+        self.assertFalse(instance.existing(self.home, show=False))
+
+    def test_upgrade_requires_consent_and_checks_cli_before_stopping(self):
+        bridge = Mock()
+        with instance.PanelEvent(self.home, create=True) as current, \
+                patch.object(install,'packages') as packages, patch.object(install,'activate') as activate:
+            for answer in ('', 'N', '1'):
+                with patch('builtins.input', return_value=answer):
+                    self.assertFalse(self.upgrade(bridge))
+                self.assertFalse(current.stop_requested())
+                self.assertFalse(current.requested())
+            packages.assert_not_called()
+            bridge.offline.side_effect = RuntimeError('CLI offline check failed')
+            with patch('builtins.input', return_value='Y'), self.assertRaisesRegex(RuntimeError, 'CLI offline'):
+                self.upgrade(bridge)
+            self.assertFalse(current.stop_requested())
+            activate.assert_not_called()
+
+    def test_upgrade_waits_for_hidden_panel_and_port_before_activation(self):
+        bridge = Mock()
+        bridge.port_free.side_effect = [False, True]
+        with instance.PanelEvent(self.home, create=True) as current:
+            def step(_):
+                if current.handle:
+                    bridge.offline.assert_called_once_with(self.home)
+                    self.assertTrue(current.stop_requested())
+                    current.close()
+            def activate(home, release):
+                self.assertEqual(bridge.port_free.call_count, 2)
+                self.assertTrue(instance.existing(home, show=False))
+            with patch.object(instance.time,'sleep',side_effect=step), patch('builtins.input',return_value='y'), \
+                    patch.object(install,'packages'), patch.object(install,'addons'), \
+                    patch.object(install,'activate',side_effect=activate) as switch:
+                self.assertTrue(self.upgrade(bridge))
+                switch.assert_called_once()
+        self.assertFalse(instance.existing(self.home, show=False))
+
+    def test_no_prompt_for_clean_install_or_after_uninstall(self):
+        bridge = Mock()
+        with patch('builtins.input') as prompt, patch.object(install,'packages'), \
+                patch.object(install,'addons'), patch.object(install,'activate') as activate:
+            self.assertTrue(self.upgrade(bridge))
+            with instance.shutdown(self.home, lambda: True):
+                pass
+            self.assertTrue(self.upgrade(bridge))
+            self.assertEqual(activate.call_count,2)
+            prompt.assert_not_called()
+
+    def test_unknown_listener_never_signalled_by_installer(self):
+        bridge = Mock()
+        bridge.port_free.return_value = False
+        with patch('builtins.input') as prompt, patch.object(instance._Event,'signal') as signal, \
+                self.assertRaisesRegex(RuntimeError,'18468'):
+            self.upgrade(bridge)
+        prompt.assert_not_called()
+        signal.assert_not_called()
+        self.assertFalse(instance.existing(self.home,show=False))
+
+    def test_legacy_manual_exit_continues_setup_in_same_window(self):
+        with instance._Event(self.home,'Panel',create=True) as legacy:
+            def manual_exit(_):
+                self.assertTrue(legacy.requested())
+                legacy.close()
+            with patch.object(instance.time,'sleep',side_effect=manual_exit), instance.maintenance(self.home), \
+                    instance.pause_panel(self.home,lambda:True, timeout=0, before_stop=self.fail) as ready:
+                self.assertTrue(ready)
 
 
 class Background(unittest.TestCase):

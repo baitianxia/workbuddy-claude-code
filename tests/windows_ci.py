@@ -9,9 +9,10 @@ import sys
 import time
 
 
-def panel_smoke(local):
+def panel_smoke(local, bundle):
     """Exercise the installed Tk panel and listener only in the workflow's fresh account."""
     from ctypes import wintypes as w
+    import tempfile
     if not re.fullmatch(r'wb[0-9a-f]{12}', local.parents[1].name.casefold()):
         raise RuntimeError('Refusing to install outside the disposable CI profile.')
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'windows/app'))
@@ -20,8 +21,14 @@ def panel_smoke(local):
     home = install.mkdir(local / 'WBClaude')
     if (any(home.iterdir()) or instance.existing(home, show=False) or not bridge.port_free()):
         raise RuntimeError('Panel test needs an empty WBClaude directory and free port 18468.')
-    release = install.stage(install.BUNDLE, home)
-    install.activate(home, release)
+    # Use the same checked panel code under a different release ID. Changing
+    # only JSON whitespace makes activation and the rollback target observable.
+    with tempfile.TemporaryDirectory(dir=local/'Temp') as tmp:
+        fixture = shutil.copytree(install.BUNDLE, Path(tmp)/'fixture', ignore=shutil.ignore_patterns('offline'))
+        with (fixture/'manifest.json').open('ab') as manifest:
+            manifest.write(b'\n')
+        initial = install.stage(fixture, home)
+    install.activate(home, initial)
     key = bridge.key(home)
 
     user = ctypes.WinDLL('user32', use_last_error=True)
@@ -90,8 +97,17 @@ def panel_smoke(local):
         if result.returncode or b'The batch file cannot be found' in result.stdout:
             raise RuntimeError(f'Uninstall command failed in the disposable profile ({result.returncode}).')
 
+    def setup(answer):
+        cmd = Path(os.environ['SystemRoot']) / 'System32/cmd.exe'
+        result = subprocess.run([str(cmd), '/d', '/c', str(bundle/'01-Setup.cmd')],
+                                cwd=bundle, input=(answer+'\r\n').encode(),
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=90)
+        print(result.stdout.decode('utf-8','replace'), flush=True)
+        if result.returncode:
+            raise RuntimeError(f'Setup command failed in the disposable profile ({result.returncode}).')
+
     print('Testing hidden Windows panel and authenticated bridge on 18468', flush=True)
-    proc = instance.launch(home, release, hidden=True)
+    proc = instance.launch(home, initial, hidden=True)
     try:
         wait_for('background bridge on 18468', ready, timeout=20)
         if visible_panel():
@@ -111,9 +127,24 @@ def panel_smoke(local):
             raise RuntimeError('Panel did not stay alive and hidden after WM_CLOSE.')
         if (local.parents[1]/'WB-Claude-Demo').exists():
             raise RuntimeError('The panel should not create a demo workspace.')
-        remove(home, '1')
+        before = install.settings(home)
+        release = home/'releases'/install.review(bundle)
+        if release == initial or before['active'] != initial.name or install.needs():
+            raise RuntimeError('Upgrade test needs a distinct release and installed dependencies.')
+        setup('')
+        if proc.poll() is not None or not ready() or install.settings(home) != before:
+            raise RuntimeError('Cancelled upgrade disturbed the installed bridge.')
+        setup('Y')
         if proc.wait(timeout=8) != 0:
-            raise RuntimeError('The background process did not exit gracefully.')
+            raise RuntimeError('Previous panel did not exit during upgrade.')
+        after = install.settings(home)
+        if after['active'] != release.name or after['previous'] != initial.name or bridge.key(home) != key:
+            raise RuntimeError('Upgrade did not preserve rollback and the original key.')
+        wait_for('upgraded bridge using the original key', ready, timeout=25, stopped=True)
+        print('Windows hidden-panel upgrade cancellation, restart and key retention passed', flush=True)
+        remove(home, '1')
+        if instance.existing(home,show=False) or not bridge.port_free():
+            raise RuntimeError('Removal left a panel or occupied port.')
         if (home/'app').exists() or (home/'releases').exists() or (home/'06-Uninstall.cmd').exists():
             raise RuntimeError('Installed program or uninstaller left behind.')
         if not (home/'cli-data/state').is_dir() or bridge.key(home) != key:
@@ -125,7 +156,14 @@ def panel_smoke(local):
         wait_for('panel event release', lambda: not instance.existing(home, show=False), stopped=True)
         wait_for('port 18468 release', bridge.port_free, stopped=True)
     print('Windows background, restore, WM_CLOSE, bridge and cleanup passed', flush=True)
-    remove(install.BUNDLE, '2')
+    setup('')
+    wait_for('reinstall after removal with no confirmation', ready, timeout=25, stopped=True)
+    if bridge.key(home) != key:
+        raise RuntimeError('Reinstall did not preserve the retained key.')
+    print('Windows immediate reinstall after ordinary uninstall passed', flush=True)
+    remove(bundle, '2')
+    if instance.existing(home,show=False) or not bridge.port_free():
+        raise RuntimeError('Full removal left a panel or occupied port.')
     if home.exists():
         raise RuntimeError('Full removal left files: '+str([p.name for p in home.iterdir()]))
     print('Windows installed uninstall, graceful shutdown, retained data and full cleanup passed', flush=True)
@@ -171,7 +209,13 @@ def main():
         subprocess.run(python + ['windows/app/install.py','check'], check=True)
         subprocess.run(python + ['tests/windows_cli_smoke.py','--env-settings'], check=True, timeout=105,
                        env=dict(os.environ, WB_EXPECTED_CLI=version))
-    panel_smoke(local)
+    import tempfile, zipfile
+    packages = Path(__file__).resolve().parents[1]/'packages'
+    archive, = packages.glob('WorkBuddy-ClaudeCode-Windows-x64-*.zip')
+    with tempfile.TemporaryDirectory(dir=temp) as tmp:
+        with zipfile.ZipFile(archive) as source:
+            source.extractall(tmp)
+        panel_smoke(local, Path(tmp)/'WorkBuddy-Windows')
     return 0
 
 

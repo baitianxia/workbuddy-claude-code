@@ -1,0 +1,7 @@
+* text=auto
+# The Windows installer verifies the exact bytes in manifest.json.
+windows/** -text
+macos/** -text
+packages/*.zip binary
+packages/SHA256SUMS text eol=lf
+README.md text eol=lf

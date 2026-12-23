@@ -84,11 +84,11 @@ def panel_smoke(local):
         launcher = folder / '06-Uninstall.cmd'
         cmd = Path(os.environ['SystemRoot']) / 'System32/cmd.exe'
         result = subprocess.run([str(cmd), '/d', '/c', str(launcher)],
-                                cwd=local, input=(choice+'\r\ny\r\n\r\n').encode(),
+                                cwd=folder, input=(choice+'\r\ny\r\n\r\n').encode(),
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=65)
         print(result.stdout.decode('utf-8', 'replace'), flush=True)
-        if result.returncode:
-            raise RuntimeError('Uninstall command failed in the disposable profile.')
+        if result.returncode or b'The batch file cannot be found' in result.stdout:
+            raise RuntimeError(f'Uninstall command failed in the disposable profile ({result.returncode}).')
 
     print('Testing hidden Windows panel and authenticated bridge on 18468', flush=True)
     proc = instance.launch(home, release, hidden=True)

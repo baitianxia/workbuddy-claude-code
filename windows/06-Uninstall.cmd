@@ -11,16 +11,9 @@ if not exist "%WB_ENTRY%" (
 )
 call :detect
 if not defined WB_PY goto missing
-rem Keep the last command together if the installed copy removes itself.
-(
-  "%WB_PY%" %WB_OPT% -I -B -X utf8 "%WB_ENTRY%"
-  if errorlevel 1 (
-    pause
-    exit /b 1
-  )
-  pause
-  exit /b 0
-)
+rem End the batch context before Python may remove this launcher.
+rem Keep cmd.exe out of the installation directory during cleanup.
+(goto) 2>nul & cd /d "%SystemRoot%\System32" && "%WB_PY%" %WB_OPT% -I -B -X utf8 "%WB_ENTRY%"
 :detect
 set "WB_PY="
 set "WB_OPT="

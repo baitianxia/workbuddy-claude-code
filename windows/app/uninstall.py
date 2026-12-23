@@ -265,3 +265,9 @@ if __name__ == '__main__':
     except Exception as exc:
         print('卸载未完成。'+str(exc)[:400]+' 请从完整解压包重试。', file=sys.stderr)
         sys.exit(1)
+    finally:
+        if sys.stdin.isatty():
+            try:
+                input('按回车关闭窗口。')
+            except (EOFError, KeyboardInterrupt):
+                pass

@@ -1,11 +1,12 @@
-"""Installer and version selector. Called by the four .cmd files in isolated mode."""
+"""Installer and version selector. Called by Windows launchers in isolated mode."""
 import ctypes, hashlib, json, os, re, secrets, shutil, struct, subprocess, sys, tempfile
 from pathlib import Path
 from types import ModuleType
 BUNDLE=Path(__file__).resolve().parent.parent
-MODULES=('engine','host','winfs','winproc','winorigin','winpath','media','panel','bridge','install','preflight')
-ACTIONS=('01-Setup','02-Start','03-Check','04-Rollback')
+MODULES=('engine','host','winfs','winproc','winorigin','winpath','media','panel','bridge','install','preflight','instance','tray')
+ACTIONS=('01-Setup','02-Start','03-Check','04-Rollback','05-Background')
 FILES={'app/'+name+'.py' for name in MODULES}|{name+'.cmd' for name in ACTIONS}|{'先读我.txt'}
+OLD_FILES=FILES-{'app/instance.py','app/tray.py','05-Background.cmd'}
 def digest(data):
     return hashlib.sha256(data).hexdigest()
 def review(path,expected=None):
@@ -13,7 +14,8 @@ def review(path,expected=None):
     code=digest(manifest)[:16]
     if expected is not None and code!=expected:raise ValueError('版本清单已变化，请重新安装。')
     rows=json.loads(manifest)
-    if not isinstance(rows,dict) or set(rows)!=FILES:raise ValueError('文件清单不完整。请重新解压整个安装包。')
+    allowed=(FILES,OLD_FILES) if expected and path.name==expected else (FILES,)
+    if not isinstance(rows,dict) or set(rows) not in allowed:raise ValueError('文件清单不完整。请重新解压整个安装包。')
     for name,h in rows.items():
         f=path/name
         if f.is_symlink() or f.resolve(strict=True)!=f or not f.is_file() or digest(f.read_bytes())!=h:
@@ -90,7 +92,7 @@ def probe_storage(fs,home):
 
 def prepare(mode,home):
     if mode in ('setup','check') and BUNDLE!=home:
-        print('WorkBuddy × Claude Code  |  Windows 试用版 44\n正在校验安装包…',flush=True)
+        print('WorkBuddy × Claude Code  |  Windows 试用版 45\n正在校验安装包…',flush=True)
         code=review(BUNDLE)
         print('安装包校验通过。正在检查安装目录和文件权限…',flush=True)
         fs=verified_module(BUNDLE,code)
@@ -136,6 +138,7 @@ def activate(home,release):
     if prev==code:prev=config.get('previous',code)
     mkdir(home/'app')
     for name in ['app/install.py',*(s+'.cmd' for s in ACTIONS),'先读我.txt']:
+        if name=='05-Background.cmd' and name not in json.loads((release/'manifest.json').read_bytes()):continue
         dst=home/name
         if dst.resolve()!=dst:raise ValueError('入口目录不允许链接。')
         if not dst.exists() or dst.read_bytes()!=(release/name).read_bytes():
@@ -237,23 +240,40 @@ def packages(home):
 
 def addons(home):
     import media
-    if media.available(home):return
-    print('可选组件用于图片和 PDF。跳过后仍可使用文本、项目和审批。')
-    if not yes('在本用户的桥接专用目录安装 Pillow 和 pypdf 吗？来源为 PyPI。'):return
+    from zipfile import BadZipFile
     target=media.lib(home)
-    with tempfile.TemporaryDirectory(dir=home,prefix='media-') as t:
-        tmp=Path(t)/'lib'
-        result=subprocess.run([sys.executable,'-I','-m','pip','--isolated','--disable-pip-version-check','install',
-             '--no-input','--only-binary=:all:','--index-url','https://pypi.org/simple','--target',str(tmp),
-             'Pillow>=11.3','pypdf>=6.1'])
-        if not result.returncode and (tmp/'PIL').is_dir() and (tmp/'pypdf').is_dir():
-            if target.exists():target.rename(home/(target.name+'.old-'+secrets.token_hex(4)))
-            tmp.rename(target)
-            print('已安装到个人目录。')
-        else:print('可选组件未安装，主程序可继续。日后可重跑安装。')
-def execute():
+    if media.available(home):
+        try:
+            media.verify(target)
+            print('离线图片和 PDF 组件已就绪。')
+            return True
+        except (OSError,subprocess.SubprocessError):
+            pass
+    print('正在从安装包校验并安装图片和 PDF 组件，无需连接 PyPI。',flush=True)
+    try:
+        with tempfile.TemporaryDirectory(dir=home,prefix='unpack-') as t:
+            tmp=mkdir(Path(t)/'lib')
+            media.unpack(BUNDLE/'offline',tmp)
+            media.verify(tmp)
+            backup=None
+            if os.path.lexists(target):
+                backup=target.with_name(target.name+'.old-'+secrets.token_hex(4))
+                target.rename(backup)
+            try:tmp.rename(target)
+            except OSError:
+                if backup is not None:backup.rename(target)
+                raise
+        print('图片和 PDF 组件已离线安装。')
+        return True
+    except (OSError,ValueError,BadZipFile,subprocess.SubprocessError) as exc:
+        if isinstance(exc,ValueError):reason=str(exc)
+        elif isinstance(exc,FileNotFoundError):reason='未找到 offline 目录或配套文件，请从完整解压目录启动安装。'
+        else:reason='离线组件未通过加载检查。请确认使用标准 x64 Python 3.12 至 3.14。'
+        print('[WB-MEDIA] '+reason+' 文本对话仍然可用。')
+        return False
+def execute(child=None,hidden=False):
     mode,=sys.argv[1:]
-    if mode not in ('setup','start','check','rollback'):raise ValueError('无效的启动方式。')
+    if mode not in ('setup','start','check','rollback','background'):raise ValueError('无效的启动方式。')
     if os.name!='nt' or struct.calcsize('P')!=8 or sys.version_info<(3,12):raise RuntimeError('请使用 64 位 Windows 及 Python 3.12 或更高版本。')
     if ctypes.windll.shell32.IsUserAnAdmin():raise RuntimeError('请用普通用户双击启动，勿使用管理员权限。')
     root=Path(os.environ['LOCALAPPDATA'])
@@ -263,6 +283,16 @@ def execute():
     prepared=prepare(mode,home)
     if prepared is None:return
     release,data=prepared
+    if child and (mode!='start' or release.name!=child):
+        raise RuntimeError('启动时版本已切换，请重新打开。')
+    owner=selected(home,data) if mode=='rollback' else release
+    ipc=None
+    if 'app/instance.py' in json.loads((owner/'manifest.json').read_bytes()):
+        ipc=verified_module(owner,owner.name,'instance')
+    if ipc and not child and mode!='check' and ipc.existing(home,show=mode!='background'):
+        if mode in ('setup','rollback'):
+            raise RuntimeError('请在已打开的面板点击「退出」，再重新运行。')
+        return
     os.chdir(home)
     sys.path.insert(0,str(release/'app'))
     import bridge,winfs
@@ -272,7 +302,7 @@ def execute():
         if not bridge.port_free():raise RuntimeError('请先关闭当前桥接面板。')
         if yes('切换到上一份已校验的程序？保留会话，数据格式不回退。'):
             activate(home,release)
-            print('切换完成，请运行 02-Start.cmd。')
+            print(r'切换完成，请运行 %LOCALAPPDATA%\WBClaude\02-Start.cmd。')
         return
     if mode=='setup':
         if not bridge.port_free():raise RuntimeError('18468 已被使用。请先关闭已启动的桥接，再运行安装。')
@@ -287,12 +317,22 @@ def execute():
         import preflight
         preflight.check(home)
         return
+    if ipc and not child:
+        ipc.launch(home,release,hidden=mode=='background')
+        return
     import panel
-    panel.run(home)
+    if ipc:panel.run(home,hidden=hidden)
+    else:panel.run(home)
 if __name__=='__main__':
-    try:execute()
+    child=os.environ.pop('WB_PANEL_RELEASE',None)
+    hidden=os.environ.pop('WB_PANEL_HIDDEN','0')=='1'
+    try:execute(child,hidden)
     except KeyboardInterrupt:print('操作已取消。');sys.exit(1)
     except Exception as exc:
+        if child and os.name=='nt':
+            ctypes.windll.user32.MessageBoxW(None,'启动未完成。'+type(exc).__name__+'  '+str(exc)[:320]+
+                '\n请运行 03-Check.cmd 诊断。','WorkBuddy × Claude Code',0x10)
+            sys.exit(1)
         print('\n启动未完成。'+type(exc).__name__+'  '+str(exc)[:500],file=sys.stderr)
         if sys.argv[1:]==['check']:
             print('请保留错误所在行和 WB 错误码。请勿发送连接密钥。',file=sys.stderr)

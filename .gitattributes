@@ -6,3 +6,4 @@ packages/*.zip binary
 packages/SHA256SUMS text eol=lf
 README.md text eol=lf
 windows/*.txt whitespace=cr-at-eol,blank-at-eol,blank-at-eof,space-before-tab
+windows/*.cmd whitespace=cr-at-eol,blank-at-eol,blank-at-eof,space-before-tab

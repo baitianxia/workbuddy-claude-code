@@ -4,12 +4,21 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 import bridge
-def run(home):
+def run(home,hidden=False):
+    from instance import PanelEvent
+    with PanelEvent(home,create=True) as event:
+        if not event.owner:
+            if not hidden:event.show()
+            return
+        _run(home,hidden,event)
+
+def _run(home,hidden,event):
     if os.name=='nt':
         try:ctypes.windll.shcore.SetProcessDpiAwareness(1)
         except (OSError,AttributeError):pass
     root=tk.Tk()
-    root.title('WorkBuddy  ×  Claude Code    |    Windows 试用版 44')
+    if hidden:root.withdraw()
+    root.title('WorkBuddy  ×  Claude Code    |    Windows 试用版 45')
     root.configure(bg='#f4f6f8')
     root.option_add('*Font',('Microsoft YaHei UI',10))
     styles=ttk.Style()
@@ -112,27 +121,42 @@ def run(home):
         ttk.Button(link,text='复制',width=6,command=lambda t=title,g=get:copy(t,g)).grid(row=i,column=2,sticky='e',pady=2)
     ttk.Button(config,text='复制目录',width=8,command=lambda:copy('目录',project.get) if project.get() else message.set('自动识别模式请在 WorkBuddy 中选择项目。')).grid(row=1,column=2,padx=(6,0))
     label(work,'',color='#526675',size=9,textvariable=message,wraplength=590).grid(row=5,column=0,sticky='ew',pady=(9,0))
-    label(work,'保持面板开启，在主聊天框发送「桥接状态」。关闭面板会停止服务。',size=9).grid(row=6,column=0,sticky='ew',pady=(3,0))
+    label(work,'点 × 转入后台。双击 02-Start.cmd 找回面板。点击「退出」结束后台进程。',size=9).grid(row=6,column=0,sticky='ew',pady=(3,0))
+    def show():
+        if closing:return
+        root.deiconify()
+        root.lift()
     def closing_now():
         nonlocal closing
+        if closing:return
+        show()
         if current is None:root.destroy();return
         if messagebox.askokcancel('停止本机服务','将中断正在进行的生成或审批。已执行的操作不会撤销。',parent=root):
             closing=True
             halt_it()
     def poll():
         nonlocal current
+        if event.requested():show()
         while not events.empty():
             k,text=events.get_nowait()
             status.config(text=text,fg='#b12e1b' if k=='error' else '#00735d')
+            if k=='error':show()
             if k in ('error','done'):
                 current=None
                 if closing:root.destroy();return
                 enable(False)
         root.after(140,poll)
-    root.protocol('WM_DELETE_WINDOW',closing_now)
+    ttk.Button(actions,text='退出',command=closing_now).pack(side='left',padx=(0,8))
+    root.protocol('WM_DELETE_WINDOW',root.withdraw)
+    try:
+        import tray
+        cleanup=tray.attach(root,show,closing_now)
+    except Exception:cleanup=None
     demo()
     root.after(150,start_it)
     root.after(100,poll)
     try:root.mainloop()
-    finally:stop.set()
+    finally:
+        stop.set()
+        if cleanup:cleanup()
 

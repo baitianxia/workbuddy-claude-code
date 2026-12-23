@@ -12,6 +12,7 @@ from unittest.mock import patch
 WINDOWS = Path(__file__).resolve().parents[1] / 'windows'
 sys.path.insert(0, str(WINDOWS / 'app'))
 import install
+import media
 import winfs
 sys.path.pop(0)
 
@@ -35,6 +36,8 @@ class Installer(TestCase):
         self.assertEqual(install.digest(package.read_bytes()), digest)
         with ZipFile(package) as archive:
             expected = ['WorkBuddy-Windows/' + name for name in install.FILES | {'manifest.json'}]
+            offline = set(media.WHEELS) | {'pillow-LICENSE.txt', 'pypdf-LICENSE.txt'}
+            expected.extend('WorkBuddy-Windows/offline/' + name for name in offline)
             self.assertCountEqual(archive.namelist(), expected)
             archive.extractall(self.root)
         folder = self.root / 'WorkBuddy-Windows'

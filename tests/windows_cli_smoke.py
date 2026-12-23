@@ -93,6 +93,7 @@ class Channel:
 
 
 def exercise(root, exe, url, requests):
+    expected = os.environ.get('WB_EXPECTED_CLI')
     home = root/'home'
     home.mkdir(mode=0o700)
     cfg = home/'.claude'
@@ -126,6 +127,8 @@ def exercise(root, exe, url, requests):
         import subprocess
         version = subprocess.check_output(winproc.claude_command(exe)+['--version'], text=True, timeout=12).strip()
         print('CLI',version,flush=True)
+        if expected:
+            assert version.split()[0] == expected, version
         calls = []
         def checked(args, **options):
             child = options['env']
@@ -148,7 +151,8 @@ def exercise(root, exe, url, requests):
         def talk(i, text):
             channel = Channel()
             headers = {'X-Conversation-ID':'fixture', 'X-Conversation-Request-ID':f'turn-{i}'}
-            body = {'model':engine.LABEL,'messages':[dict(role='user',content=text)]}
+            body = {'model':engine.LABEL,'messages':[dict(role='user',content=text)],
+                    'tools':[dict(function=dict(name='AskUserQuestion'))]}
             result, ask = bridge.dispatch(headers, body, channel)
             print(f'turn {i}: {result[:220]}', flush=True)
             assert not ask and result
@@ -171,8 +175,13 @@ def exercise(root, exe, url, requests):
                 assert any(m == MODEL and a == ANSWER2 and streamed and prior and key
                            for m,a,streamed,prior,key in requests),requests
                 assert settings.read_bytes() == original
-                transcript = cfg/'projects'/engine.project_key(state.base)/(sid+'.jsonl')
-                assert transcript.is_file() and ANSWER2 in transcript.read_text()
+                if version.split()[0] == '2.1.77':
+                    assert sid in state.legacy_sessions
+                    (transcript,) = (cfg/'projects').glob('*/'+sid+'.jsonl')
+                else:
+                    transcript = cfg/'projects'/engine.project_key(state.base)/(sid+'.jsonl')
+                assert transcript.is_file() and ANSWER2 in transcript.read_text(encoding='utf-8')
+                assert '已在该会话中' in talk(5, '/resume '+sid)
                 print('OK: real CLI, loopback stub, settings, streaming, resume with prior turns, status and /context')
             finally:
                 print('Loopback requests:',len(requests),flush=True)

@@ -1,11 +1,72 @@
-"""Optional media helpers. Decode only the bytes already approved in WorkBuddy."""
+"""Bundled offline media helpers. Decode only the bytes already approved in WorkBuddy."""
 from pathlib import Path
 from io import BytesIO
 import os, sys, subprocess, tempfile, json, math
-def lib(home):return home/('media-'+sys.implementation.cache_tag)
+import hashlib
+from zipfile import ZipFile
+
+# Hashes of the original PyPI wheels. Do not resolve or execute package installers.
+WHEELS = {
+    "pillow-13.0.0-cp312-cp312-win_amd64.whl": "ff3fe9eb621fbb9db4c4be33ab946f6bac5f98ab50ca8d3260503653656c961b",
+    "pillow-13.0.0-cp313-cp313-win_amd64.whl": "9dda0788a9932776a75d8bcc020076edc308ce2508b51f6739a45e3158b3fc42",
+    "pillow-13.0.0-cp314-cp314-win_amd64.whl": "f7cbb7a64e7ec664775195e4f81923bc8a93d9451b963f844e59118f63147a7a",
+    "pypdf-7.4.2-py3-none-any.whl": "50c057d2928b337757944aff50d9da4f72666381f9f94f3684f490f1380bd3f7"
+}
+
+def compatible():
+    import sysconfig
+    tag = 'cp%d%d' % sys.version_info[:2]
+    return [n for n in WHEELS if n.endswith('-py3-none-any.whl') or
+            n.endswith(f'-{tag}-{tag}-win_amd64.whl') and sys.implementation.name=='cpython'
+            and not sysconfig.get_config_var('Py_GIL_DISABLED') and sysconfig.get_platform()=='win-amd64']
+
+def lib(home):
+    stamp=hashlib.sha256(''.join(WHEELS.values()).encode()).hexdigest()[:12]
+    return home/('media-'+sys.implementation.cache_tag+'-'+stamp)
+
 def available(home):
     directory=lib(home)
     return directory.resolve()==directory and all((directory/n/'__init__.py').is_file() for n in ['PIL','pypdf'])
+
+def unpack(folder,target):
+    names=compatible()
+    if len(names)!=2:
+        raise ValueError('离线图片与 PDF 组件需要标准 x64 Python 3.12、3.13 或 3.14。')
+    for name in names:
+        path=folder/name
+        if path.resolve(strict=True)!=path or not path.is_file() or path.stat().st_size>12*1024*1024:
+            raise ValueError('离线组件路径或大小异常。')
+        blob=path.read_bytes()
+        if hashlib.sha256(blob).hexdigest()!=WHEELS[name]:
+            raise ValueError('离线组件校验失败，请重新完整解压安装包。')
+        # Purelib/platlib wheels only. Copy package and license files into a new
+        # private directory, without touching site-packages, PATH or pip.
+        with ZipFile(BytesIO(blob)) as archive:
+            for item in archive.infolist():
+                parts=item.filename.split('/')
+                if (len(parts)<2 or any(not part or part in ('.','..') or ':' in part or chr(92) in part for part in parts)
+                        or (parts[0] not in ('PIL','pypdf') and not parts[0].endswith('.dist-info'))):
+                    raise ValueError('离线组件内容异常。')
+                out=target.joinpath(*parts)
+                out.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
+                with out.open('xb') as f:f.write(archive.read(item))
+
+def verify(directory):
+    test="""import sys, io
+sys.path.insert(0,sys.argv[1])
+from PIL import Image
+from pypdf import PdfReader
+for fmt in ('JPEG','PNG'):
+    buf=io.BytesIO()
+    Image.new('RGB',(4,5),'white').save(buf,fmt)
+    with Image.open(buf) as im:
+        im.load()
+        assert im.size==(4,5)
+"""
+    subprocess.run([sys.executable,'-I','-B','-X','utf8','-c',test,str(directory)],
+                   stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
+                   cwd=directory,check=True,timeout=30,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+
 def shape(width,height,rgb):
     # Restrict labels to high-confidence, flat, single-colour geometric figures.
     def diff(a,b):return max(abs(int(x)-int(y)) for x,y in zip(a,b))
@@ -92,14 +153,14 @@ def decode(raw):
         out=dict(width=base.width,height=base.height)
         thumb=base.copy()
         thumb.thumbnail((320,320))
-        out.update(shape(thumb.width,thumb.height,list(thumb.getdata())))
+        out.update(shape(thumb.width,thumb.height,list(thumb.get_flattened_data())))
         if 'shape' not in out:
             text=ocr(base)
             if text:out.update(ocr=text[:6000],truncated=len(text)>6000,vision=True)
         return out
 def analyze(raw):
     home=Path(__file__).resolve().parents[3]
-    if not available(home):raise ValueError('未安装本机图片和 PDF 组件。请重跑安装并选择可选组件。')
+    if not available(home):raise ValueError('图片和 PDF 组件未就绪。请完整解压新版安装包，重新运行 01-Setup.cmd。')
     try:
         z=subprocess.run([sys.executable,'-I','-B','-X','utf8',str(Path(__file__).resolve())],input=raw,
                          cwd=home,timeout=30,check=True,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,

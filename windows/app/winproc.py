@@ -1,5 +1,7 @@
 """Native subprocess and model runtime for the Windows bridge (standard library)."""
 import contextlib
+from functools import lru_cache
+import re
 from collections import ChainMap
 import ctypes
 import http.client
@@ -216,6 +218,23 @@ def claude_command(path):
     if entry.name.lower() == 'cli.js' and entry.is_absolute():
         return [binary('node'), str(path)]
     return [str(path)]
+
+
+def cli_version(path):
+    entry=Path(path)
+    stat=entry.stat()
+    return _cli_version(tuple(claude_command(path)),stat.st_size,stat.st_mtime_ns)
+
+
+@lru_cache(maxsize=8)
+def _cli_version(command,size,mtime):
+    result=subprocess.run([*command,'--version'],stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,
+                   stderr=subprocess.DEVNULL,cwd=Path(os.environ['SystemRoot'])/'System32' if WINDOWS else '/',
+                   timeout=18,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+    match=re.search(rb'(?im)^\s*(?:Claude Code\s+)?v?(\d+\.\d+(?:\.\d+){0,3})\b',result.stdout)
+    if result.returncode or not match:
+        raise RuntimeError('无法核实 Claude Code 版本。请在终端检查 claude --version。')
+    return match[1].decode('ascii')
 
 
 def models():

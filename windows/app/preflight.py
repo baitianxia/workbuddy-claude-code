@@ -12,12 +12,13 @@ def workbuddy():
     return None
 def version(exe):
     path=winproc.binary(exe)
-    command=winproc.claude_command(path) if exe=='claude' else [path]
+    if exe=='claude':return winproc.cli_version(path)
+    command=[path]
     r=subprocess.run(command+['--version'],stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,
                      stderr=subprocess.DEVNULL,cwd=Path(os.environ['SystemRoot'])/'System32' if os.name=='nt' else '/',timeout=18,
                      creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
     if r.returncode:raise RuntimeError(f'{exe} --version 执行失败，退出码 {r.returncode}。')
-    pattern=rb'(?im)^\s*(?:Claude Code\s+)?v?(\d+\.\d+(?:\.\d+){0,3})\b' if exe=='claude' else rb'\b(\d+\.\d+(?:\.\d+){0,3})\b'
+    pattern=rb'\b(\d+\.\d+(?:\.\d+){0,3})\b'
     match=re.search(pattern,r.stdout)
     if not match:raise RuntimeError(f'无法识别 {exe} --version 返回的版本号。')
     return match[1].decode('ascii')
@@ -67,7 +68,8 @@ def check(home):
     def media_check():
         if not media.available(home):raise RuntimeError('没有安装选配的图片及 PDF 组件。')
         import io
-        sys.path.append(str(media.lib(home)))
+        media.verify(media.lib(home))
+        sys.path.insert(0,str(media.lib(home)))
         from PIL import Image, ImageDraw
         import pypdf
         buf=io.BytesIO()
@@ -77,7 +79,7 @@ def check(home):
     def live():
         if not bridge.port_free():raise RuntimeError('请先点面板中的停止按钮再运行完整诊断，18468 已在使用。')
         bridge.serve(home,bridge.CLI,None,threading.Event(),lambda k,t:info(t),diagnostic=True)
-    info('WB-LIVE-44-WIN  /  Windows '+platform.version()+'  /  '+platform.machine()+'  /  Python '+platform.python_version())
+    info('WB-LIVE-45-WIN  /  Windows '+platform.version()+'  /  '+platform.machine()+'  /  Python '+platform.python_version())
     info('本次自检不发送对话。正式聊天沿用本机 Claude Code 的服务提供方，可能联网并产生费用。')
     for name in ('git','bash','claude'):attempt(name,lambda n=name:version(n))
     attempt('Windows 当前用户进程',process)

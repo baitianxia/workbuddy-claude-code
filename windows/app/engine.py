@@ -517,7 +517,7 @@ def _real_desktop(sid,rid,meta,out,b):
         _live_log(b,'desktop_origin',client=client,reason=type(error).__name__)
         return False
 
-VERSION='WB-LIVE-44-WIN'
+VERSION='WB-LIVE-45-WIN'
 def digest(s):return hashlib.sha256(s.encode()).hexdigest()
 
 def live_tree(project):
@@ -554,6 +554,7 @@ class State:
         self.meta=meta
         self.base=base or Path(tempfile.mkdtemp(dir=b.temp))
         self.cli_profile=getattr(b,'model',None)==CLI
+        self.legacy_sessions=[]
         self.workspace=self.base/'chat'
         self.workspace.mkdir(mode=0o700,exist_ok=True)
         AcceptanceStore._private(self.workspace)
@@ -604,6 +605,10 @@ class State:
         self.mode=mode
         self.planning=obj['planning']
         self.session=obj['cli']
+        ids=obj.get('legacy_sessions',[])
+        if type(ids) is not list or len(ids)>256 or any(not sid or not AcceptanceStore._valid_session(sid) for sid in ids):
+            raise ValueError
+        self.legacy_sessions=ids
         # Extension startup always requires a new approval.
         self.extensions=obj.get('extensions') is True and mode=='逐次审批'
         self.config_ref=obj.get('config_ref') if _real_active(self) else None
@@ -731,7 +736,7 @@ class AcceptanceStore:
             raise Blocked('会话标识异常，已停止。')
         self._private(st.base)
         data=dict(v=2,binding=st.binding,model41=getattr(st,'model41',None),mode=st.mode,pin=st.pin,planning=st.planning,extensions=st.extensions,
-                  cli=st.session,undo40=getattr(st,'undo40',None),timeline=getattr(st,'timeline',[]),ts_known=getattr(st,'ts_known',False),config_ref=getattr(st,'config_ref',None),consumed=sorted(st.seen.ids))
+                  cli=st.session,legacy_sessions=getattr(st,'legacy_sessions',[]),undo40=getattr(st,'undo40',None),timeline=getattr(st,'timeline',[]),ts_known=getattr(st,'ts_known',False),config_ref=getattr(st,'config_ref',None),consumed=sorted(st.seen.ids))
 
 
         fd,tmp=tempfile.mkstemp(prefix='.ledger-',dir=st.base)
@@ -2494,14 +2499,20 @@ def _hist_scan(turn,scope,selected=None):
         fd=_hist_dir(None,_history_root(turn.st),False)
         fd=_hist_dir(fd,'projects',not native)
     except FileNotFoundError:return {}
-    # Only inspect the task's own project namespace, never the user's CLI sessions.
-    for key in ([project_key(base)] if native else winfs.listing(fd,private=True)):
-        if native and not os.path.lexists(fd/key):return {}
+    # Older CLIs use a cwd namespace shared with terminal sessions. Never
+    # enumerate it. Only check exact UUIDs previously observed in this task.
+    legacy=getattr(turn.st,'legacy_sessions',[]) if native else []
+    legacy_key=re.sub('[^a-zA-Z0-9]','-',str(folder)) if legacy else None
+    keys=[project_key(base)] if native else winfs.listing(fd,private=True)
+    if legacy_key and len(legacy_key)<=200:keys.append(legacy_key)
+    for key in keys:
+        if native and not os.path.lexists(fd/key):continue
         turn.check()
         meta=(fd/key).lstat()
         if not stat.S_ISDIR(meta.st_mode):continue
         sub=_hist_dir(fd,key)
-        for filename in winfs.listing(sub,private=True):
+        names=[sid+'.jsonl' for sid in legacy] if key==legacy_key else winfs.listing(sub,private=True)
+        for filename in names:
             if not filename.endswith('.jsonl'):continue
             sid=filename[:-6]
             if not AcceptanceStore._valid_session(sid) or (selected and selected!=sid):continue
@@ -3582,19 +3593,28 @@ class Native:
         env.update(CLAUDE_CODE_DISABLE_AUTO_MEMORY='1',
                    CLAUDE_CODE_ATTRIBUTION_HEADER='0',CLAUDE_CODE_DISABLE_BACKGROUND_TASKS='1')
         env['CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING']='1'
+        self.compat77=self.model41==CLI and winproc.cli_version(self.b.claude)=='2.1.77'
+        if self.compat77:
+            if extra:raise Blocked('2.1.77 兼容模式不加载额外扩展。请停用扩展后重试。')
+            self.tools.intersection_update(_READ+_INTERACTIVE+('Write','Edit','Bash'))
         self.settings=config_apply(self.st,self.tools,extra)
+        if self.compat77:self.settings['disableAllHooks']=True
         self.ask=self.settings['permissions']['ask']
         opts=winproc.claude_command(self.b.claude)
-        if self.model41==CLI:
+        if self.compat77:
+            opts+=['--setting-sources','user']
+        elif self.model41==CLI:
             # --restricted ignores the user's login-provider settings. Limit
             # settings to the user, disable customizations, retain the SDK hook,
             # explicit tool list, CLI manual mode and the approval handshake.
             opts+=['--setting-sources','user','--safe-mode']
         else:
             opts+=['--restricted','--setting-sources','','--model',self.model41]
+        mode='default' if self.compat77 else 'manual'
+        if not self.compat77:opts+=['--permission-prompts','host']
         opts+=['--strict-mcp-config','--no-chrome','--tools',','.join(sorted(self.tools)),
-              '--permission-mode','plan' if self.st.planning else 'manual',
-              '--permission-prompts','host','--permission-prompt-tool','stdio',
+              '--permission-mode','plan' if self.st.planning else mode,
+              '--permission-prompt-tool','stdio',
               '--settings',json.dumps(self.settings),'--replay-user-messages',
               '--input-format','stream-json','--output-format','stream-json',
               '--verbose','--include-partial-messages']
@@ -3686,8 +3706,10 @@ class Native:
             (self.extra and extension_mcp_tool(name,self.servers)))
 
     def _recheck_settings(self):
-        if getattr(self.st,'config_ref',None) is not None and config_apply(self.st,self.tools,self.extra)!=self.settings:
-            raise Blocked(_CFG_CHANGED)
+        if getattr(self.st,'config_ref',None) is not None:
+            expected=config_apply(self.st,self.tools,self.extra)
+            if getattr(self,'compat77',False):expected['disableAllHooks']=True
+            if expected!=self.settings:raise Blocked(_CFG_CHANGED)
 
     def _grant(self,name,data):
         self._recheck_settings()
@@ -3828,14 +3850,23 @@ class Native:
         init=self.rpc('initialize',hooks={'PreToolUse':[{'matcher':'','hookCallbackIds':['wb-permissions'],'timeout':240}]},sdkMcpServers=[])
         self._native_usage41=('session_state' in init and 'pid' in init and not getattr(self.turn,'history_source',None))
         mode=init.get('current_permission_mode')
-        if init.get('hooks_applied') is not True or mode not in (('plan',) if self.st.planning else ('manual','default')):
+        legacy=getattr(self,'compat77',False)
+        if legacy:
+            # 2.1.77 confirms the tool policy via get_settings, then reports
+            # permissionMode on system.init. It has no hooks_applied field.
+            if (init.get('pid') is None or init.get('hooks_applied') is False or
+                    mode not in (None,'plan' if self.st.planning else 'default')):
+                raise Blocked('旧版 CLI 权限握手不一致，未发送消息。')
+        elif init.get('hooks_applied') is not True or mode not in (('plan',) if self.st.planning else ('manual','default')):
             raise Blocked('本机 CLI 未启用所需权限模式。')
         effective=self.rpc('get_settings').get('effective',{})
         config_verify(self.settings,effective)
         perms=effective.get('permissions',{})
         if getattr(self,'model41',None)==CLI and perms.get('allow'):
             raise Blocked('Claude Code 的预授权规则与逐次审批冲突。请检查用户设置 permissions.allow。未发送消息。')
-        if not set(self.ask).issubset(set(perms.get('ask',[]))) or perms.get('allow') or effective.get('disableAllHooks'):
+        if (not set(self.ask).issubset(set(perms.get('ask',[]))) or perms.get('allow') or
+                (legacy and (effective.get('disableAllHooks') is not True or not self.tools.issubset(self.ask)))
+                or (not legacy and effective.get('disableAllHooks'))):
             raise Blocked('CLI 未确认逐次审批规则，未发送用户消息。')
         if self.servers:
             start=time.monotonic()
@@ -3857,6 +3888,13 @@ class Native:
         if ({r['name'] for r in servers}!=set(self.servers) or any(s['status']!='connected' for s in servers)
             or any(t not in self.tools and not extension_mcp_tool(t,self.servers) for t in active)):
             raise Blocked('CLI 注册了授权范围外的工具。')
+        if getattr(self,'compat77',False):
+            if e.get('claude_code_version')!='2.1.77' or e.get('permissionMode')!=('plan' if self.st.planning else 'default'):
+                raise Blocked('2.1.77 兼容模式未能确认会话权限，已停止。')
+            ids=self.st.legacy_sessions
+            if e['session_id'] not in ids:
+                ids.append(e['session_id'])
+                del ids[:-256]
         self.active=active
         self.session=e['session_id']
         if getattr(self,'model41',None)==CLI:self.st.cli_model=_cli_model(e.get('model'))

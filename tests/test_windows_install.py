@@ -66,7 +66,7 @@ class Installer(TestCase):
 
     def test_after_activation(self):
         release, _ = install.prepare('setup', self.home)
-        install.activate(self.home, release, install.MODELS[0])
+        install.activate(self.home, release)
         active = (self.home / 'active.json').read_bytes()
         for source in (WINDOWS, self.home):
             with patch.object(install, 'BUNDLE', source):
@@ -80,7 +80,7 @@ class Installer(TestCase):
             self.assertEqual(kw, dict(directory=True, private=True))
             if path == versions:
                 winfs._deny('ACL-WRITE')
-        with patch.object(install, 'verified_fs', return_value=winfs), \
+        with patch.object(install, 'verified_module', return_value=winfs), \
                 patch.object(winfs, 'secure', side_effect=validate), \
                 self.assertRaisesRegex(PermissionError, 'releases .*WB-ACL-WRITE') as context:
             install.prepare('setup', self.home)
@@ -104,7 +104,7 @@ class Installer(TestCase):
         code = install.review(bundle)
         (bundle / 'app/winfs.py').write_bytes(b'raise AssertionError()')
         with self.assertRaises(ValueError):
-            install.verified_fs(bundle, code)
+            install.verified_module(bundle, code)
         with patch.object(install, 'BUNDLE', bundle), self.assertRaises(ValueError):
             install.prepare('check', self.home)
         self.assertEqual(list(self.home.iterdir()), [])

@@ -3,7 +3,9 @@ import contextlib, ctypes, http.client, json, os, re, secrets, socket, tempfile,
 from pathlib import Path
 from types import SimpleNamespace
 import host, winfs, winproc
-from install import mkdir, write, MODELS
+from install import mkdir, write
+CLI=winproc.CLI
+MODELS=winproc.SUPPORTED
 BASE='http://127.0.0.1:18468/v1'
 URL=BASE+'/chat/completions'
 LABEL=host.LABEL
@@ -59,11 +61,16 @@ def pin_path(home,value):
     checked=winorigin.project_root(str(p),b,Path.home(),module().SKIP,(),host.ENGINE,winfs.secure)
     if not checked:raise ValueError('请在当前用户目录下选择独立的本地项目，避开系统、共享、同步目录和链接。')
     return checked
-def offline(home,model):
-    if model not in MODELS:raise ValueError('未知模型。')
+def offline(home,model=CLI):
+    if model!=CLI and model not in MODELS:raise ValueError('未知模型。')
     mod=module()
-    mod.local_weights(model)
-    for exe in ('git','bash','ollama','claude'):winproc.binary(exe)
+    if model==CLI:
+        from preflight import version
+        print('Claude Code '+version('claude')+'，现有 CLI 可以启动。')
+    else:
+        mod.local_weights(model)
+        winproc.binary('ollama')
+    for exe in ('git','bash','claude'):winproc.binary(exe)
     with tempfile.TemporaryDirectory(dir=home,prefix='test-') as tmp:
         path=Path(tmp)
         winfs.secure(path,directory=True,private=True)
@@ -76,7 +83,7 @@ def offline(home,model):
                 store.save(state)
                 if store.state(b,'selfcheck',None).binding!=state.binding:raise RuntimeError('会话恢复检查失败。')
             finally:b.close()
-    mod.check_local(winproc.binary('claude'),model)
+    if model!=CLI:mod.check_local(winproc.binary('claude'),model)
     return mod.VERSION
 def bind():
     s=socket.socket(socket.AF_INET,socket.SOCK_STREAM)
@@ -147,12 +154,12 @@ def warmup(port,model,stop):
 
 
 def serve(home,model,pin,stop,notify,*,diagnostic=False):
-    if model not in MODELS:raise ValueError('无效的本地模型。')
+    if model!=CLI and model not in MODELS:raise ValueError('未知的运行方式。')
     m=module()
-    m.local_weights(model)
+    if model!=CLI:m.local_weights(model)
     k=key(home)
     pin=pin_path(home,pin)
-    claude,ollama=winproc.binary('claude'),winproc.binary('ollama')
+    claude=winproc.binary('claude')
     for i in range(12):
         try:sock=bind();break
         except OSError as exc:
@@ -160,12 +167,16 @@ def serve(home,model,pin,stop,notify,*,diagnostic=False):
                 raise RuntimeError('18468 端口被占用或未释放。请检查旧面板，稍后重试。') from exc
             if stop.wait(.4):return
     with sock,tempfile.TemporaryDirectory(dir=home,prefix='run-') as tmp:
-        notify('starting','正在启动独立 Ollama，检查本地模式…')
-        with m.server(ollama,tmp,model) as port:
+        with contextlib.ExitStack() as stack:
+            port=None
+            if model!=CLI:
+                notify('starting','正在启动独立 Ollama，检查本地模式…')
+                port=stack.enter_context(m.server(winproc.binary('ollama'),tmp,model))
+                if stop.is_set():return
+                notify('starting','正在加载 '+model+'，首次启动可能需要几分钟…')
+                if not warmup(port,model,stop):return
             if stop.is_set():return
-            notify('starting','正在加载 '+model+'，首次启动可能需要几分钟…')
-            if not warmup(port,model,stop):return
-            data=mkdir(home/'data')
+            data=mkdir(home/('cli-data' if model==CLI else 'data'))
             project=m._setup_live(data)
             sock.listen(32)
             while not stop.is_set():
@@ -183,6 +194,9 @@ def serve(home,model,pin,stop,notify,*,diagnostic=False):
                     if errors:raise errors[0]
                     if stop.is_set():return
                     if diagnostic:
+                        if model==CLI:
+                            notify('tested','本机连接、模型列表与密钥检查通过，未发送推理请求。')
+                            return
                         notify('tested','已核实本机 18468 模型列表及密钥。正在测试真实推理…')
                         result=infer(m,port,model,home,stop)
                         notify('tested','Claude Code 已收到本机 '+result+' 的真实回复。')

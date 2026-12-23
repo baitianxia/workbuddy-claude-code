@@ -3,6 +3,7 @@ import ctypes
 import os
 from pathlib import Path
 import subprocess
+import shutil
 import sys
 
 
@@ -30,7 +31,19 @@ def main():
     print('Checking fresh, non-admin Windows profile', flush=True)
     check = subprocess.run(python + ['windows/app/install.py', 'check'])
     suite = subprocess.run(python + ['-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_windows*.py', '-v'])
-    return check.returncode or suite.returncode
+    if check.returncode or suite.returncode:
+        return 1
+    # Only this throwaway, non-admin CI profile gets a CLI fixture. The real
+    # setup must discover it without a PATH entry, WinGet or a model runtime.
+    node = Path(shutil.which('node.exe')).resolve(strict=True)
+    npm = node.parent / 'node_modules/npm/bin/npm-cli.js'
+    subprocess.run([node, npm, 'install', '--global', '--prefix', roaming / 'npm',
+                    '--ignore-scripts', '--no-audit', '--no-fund', '--fetch-retries=1',
+                    '--cache', temp / 'cache', '@anthropic-ai/claude-code@2.1.278'],
+                   timeout=125, check=True)
+    subprocess.run(python + ['windows/app/install.py','check'], check=True)
+    subprocess.run(python + ['tests/windows_cli_smoke.py','--env-settings'], check=True, timeout=105)
+    return 0
 
 
 if __name__ == '__main__':

@@ -6,7 +6,6 @@ BUNDLE=Path(__file__).resolve().parent.parent
 MODULES=('engine','host','winfs','winproc','winorigin','winpath','media','panel','bridge','install','preflight')
 ACTIONS=('01-Setup','02-Start','03-Check','04-Rollback')
 FILES={'app/'+name+'.py' for name in MODULES}|{name+'.cmd' for name in ACTIONS}|{'先读我.txt'}
-MODELS=('qwen2.5:7b','qwen2.5:14b')
 def digest(data):
     return hashlib.sha256(data).hexdigest()
 def review(path,expected=None):
@@ -49,14 +48,14 @@ def stage(bundle,home,expected=None):
     review(target,code)
     return target
 
-def verified_fs(bundle,code):
+def verified_module(bundle,code,name="winfs"):
     # Run only the checked source bytes, without adding the unpacked app to sys.path.
     manifest=(bundle/'manifest.json').read_bytes()
-    path=bundle/'app'/'winfs.py'
+    path=bundle/'app'/(name+'.py')
     source=path.read_bytes()
-    if digest(manifest)[:16]!=code or digest(source)!=json.loads(manifest)['app/winfs.py']:
-        raise ValueError('权限检查模块已变化，请重新解压。')
-    module=ModuleType('_wb_install_fs')
+    if digest(manifest)[:16]!=code or digest(source)!=json.loads(manifest)['app/'+name+'.py']:
+        raise ValueError('检查模块已变化，请重新解压。')
+    module=ModuleType('_wb_install_'+name)
     module.__file__=str(path)
     exec(compile(source,str(path),'exec'),vars(module))
     return module
@@ -91,15 +90,23 @@ def probe_storage(fs,home):
 
 def prepare(mode,home):
     if mode in ('setup','check') and BUNDLE!=home:
-        print('WorkBuddy × Claude Code  |  Windows 试用版 43\n正在校验安装包…',flush=True)
+        print('WorkBuddy × Claude Code  |  Windows 试用版 44\n正在校验安装包…',flush=True)
         code=review(BUNDLE)
         print('安装包校验通过。正在检查安装目录和文件权限…',flush=True)
-        fs=verified_fs(BUNDLE,code)
+        fs=verified_module(BUNDLE,code)
         check_dirs(fs,home,home/'releases'/code,existing_only=True)
         probe_storage(fs,home)
         print('安装目录权限和临时文件读写检查通过。',flush=True)
         data=settings(home)
         if mode=='check' and not data:
+            proc=verified_module(BUNDLE,code,'winproc')
+            load_cli_path(home,fs)
+            for tool in ('claude','git','bash'):
+                try:
+                    path=proc.binary(tool)
+                    print('已找到 '+tool+('（npm）' if path.endswith('.js') else ''))
+                except (RuntimeError,OSError):
+                    print('未找到 '+tool+'，请在安装窗口选择已有程序或按提示补装。')
             print('尚未完成安装。请双击 01-Setup.cmd 继续。')
             return None
         if mode=='setup':
@@ -110,7 +117,7 @@ def prepare(mode,home):
         data=settings(home)
     if not data:raise RuntimeError('请从解压后的完整安装包双击 01-Setup.cmd。')
     release=selected(home,data,mode=='rollback')
-    fs=verified_fs(release,release.name)
+    fs=verified_module(release,release.name)
     check_dirs(fs,home,release)
     return release,data
 
@@ -119,12 +126,11 @@ def settings(home):
     if not f.exists():return {}
     if f.resolve()!=f or f.stat().st_size>4096:raise ValueError('版本配置异常。')
     data=json.loads(f.read_bytes())
-    if (not isinstance(data,dict) or not all(re.fullmatch('[0-9a-f]{16}',data.get(k,'')) for k in ('active','previous'))
-        or data.get('model') not in MODELS):raise ValueError('版本选择异常，请从压缩包重新运行安装。')
+    if (not isinstance(data,dict) or not all(re.fullmatch('[0-9a-f]{16}',data.get(k,'')) for k in ('active','previous'))):raise ValueError('版本选择异常，请从压缩包重新运行安装。')
     return data
-def activate(home,release,model):
+def activate(home,release):
     code=review(release,release.name)
-    if release!=home/'releases'/code or model not in MODELS:raise ValueError('无效版本。')
+    if release!=home/'releases'/code:raise ValueError('无效版本。')
     config=settings(home)
     prev=config.get('active',code)
     if prev==code:prev=config.get('previous',code)
@@ -134,7 +140,9 @@ def activate(home,release,model):
         if dst.resolve()!=dst:raise ValueError('入口目录不允许链接。')
         if not dst.exists() or dst.read_bytes()!=(release/name).read_bytes():
             write(dst,(release/name).read_bytes())
-    write(home/'active.json',json.dumps(dict(active=code,previous=prev,model=model)).encode())
+    # Keep opaque legacy fields for rollback. Fresh installs only record release IDs.
+    config.update(active=code,previous=prev)
+    write(home/'active.json',json.dumps(config).encode())
 def selected(home,data,previous=False):
     code=data['previous' if previous else 'active']
     if not re.fullmatch('[0-9a-f]{16}',code):raise ValueError('无效版本目录。')
@@ -143,54 +151,90 @@ def selected(home,data,previous=False):
     return release
 def yes(prompt):
     return input(prompt+' [y/N]  ').strip().lower() in ('y','yes')
+def load_cli_path(home,fs):
+    path=home/'cli-path.txt'
+    if not os.environ.get('WB_CLAUDE_EXE') and os.path.lexists(path):
+        os.environ['WB_CLAUDE_EXE']=fs.read(path,8192,private=True).decode('utf-8').strip()
+
+def locate_cli(home):
+    import winproc
+    try:
+        return winproc.binary('claude')
+    except (RuntimeError,FileNotFoundError):
+        print('未自动找到 Claude Code。若已经安装，请选择现有的 claude.exe，或让安装器重新扫描。')
+    while True:
+        choice=input('1 选择已有程序    2 重新扫描    回车查看安装方式    Q 退出  ').strip().lower()
+        if not choice:return None
+        if choice=='q':raise RuntimeError('已取消，未安装 Claude Code。')
+        if choice=='1':
+            import tkinter as tk
+            from tkinter import filedialog
+            popup=tk.Tk()
+            popup.withdraw()
+            try:
+                value=filedialog.askopenfilename(parent=popup,title='选择你已安装的 Claude Code 命令行程序',
+                         filetypes=[('Claude Code','claude.exe')])
+            finally:popup.destroy()
+            if not value:continue
+            os.environ['WB_CLAUDE_EXE']=value
+        elif choice=='2':
+            os.environ.pop('WB_CLAUDE_EXE',None)
+        else:continue
+        try:
+            resolved=winproc.binary('claude')
+        except (RuntimeError,OSError):
+            os.environ.pop('WB_CLAUDE_EXE',None)
+            print('未找到可用的 Claude Code，请选择命令行版本或检查 npm 安装。')
+            continue
+        path=home/'cli-path.txt'
+        if choice=='1':write(path,str(Path(value)).encode('utf-8'))
+        else:path.unlink(missing_ok=True)
+        return resolved
+
 def needs():
     import winproc
     missing=[]
-    for exe,pkg in [('git','Git.Git'),('bash','Git.Git'),('claude','Anthropic.ClaudeCode'),('ollama','Ollama.Ollama')]:
+    for exe,pkg in [('git','Git.Git'),('bash','Git.Git'),('claude','Anthropic.ClaudeCode')]:
         try:winproc.binary(exe)
         except (RuntimeError,FileNotFoundError):
             if pkg not in missing:missing.append(pkg)
     return missing
-def packages():
+
+def find_winget():
+    alias=Path(os.environ['LOCALAPPDATA'])/'Microsoft/WindowsApps/winget.exe'
+    for path in dict.fromkeys([str(alias),shutil.which('winget.exe')]):
+        if not path or not Path(path).is_absolute():continue
+        try:
+            if not subprocess.run([path,'--version'],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.DEVNULL,timeout=8).returncode:return path
+        except (OSError,subprocess.TimeoutExpired):pass
+
+def packages(home):
     from preflight import workbuddy
+    found=locate_cli(home)
+    if found:print('已找到 Claude Code，使用现有安装。')
+    if not workbuddy():
+        print('未在默认位置找到 WorkBuddy。已有自定义安装可以继续。官网 https://www.workbuddy.cn/app-download/')
     missing=needs()
-    if not workbuddy() and yes('默认位置未找到 WorkBuddy。需要用 WinGet 安装 Tencent.WorkBuddy 吗？已有自定义安装请选 N。'):
-        missing.append('Tencent.WorkBuddy')
     if not missing:return
-    print('缺少以下依赖，将从 WinGet 官方社区源安装。安装器可能要求确认。')
-    print('  '+', '.join(missing))
-    winget=shutil.which('winget.exe')
-    if winget and yes('现在安装缺少的程序吗？'):
+    print('缺少依赖  '+', '.join(missing))
+    winget=find_winget()
+    if not winget:print('WinGet 不可用，已跳过自动安装。')
+    elif yes('通过 WinGet 安装上述缺少的程序吗？'):
         for name in missing:
-            result=subprocess.run([winget,'install','--exact','--id',name,'--source','winget'])
-            if result.returncode and name in needs():print('未确认完成。请查看上方 '+name+' 安装器消息。')
-    if 'Tencent.WorkBuddy' in missing and not workbuddy():
-        print('请核对 WorkBuddy 是否已安装。也可以在面板打开官方下载页。')
-    missing=needs()
-    if missing:
-        print('仍缺少 '+', '.join(missing))
-        print('安装地址见「先读我」。安装完成后请关闭当前窗口，重新双击 01-Setup.cmd。')
-        raise RuntimeError('依赖未就绪。')
-def model_choice(home):
-    import winproc
-    from bridge import module
-    m=module()
-    present=[]
-    for i,model in enumerate(MODELS,1):
-        try:m.local_weights(model);status='已安装';present.append(model)
-        except (ValueError,RuntimeError,KeyError,StopIteration,OSError):status='未找到完整模型'
-        print(str(i)+'. '+model+'   '+status)
-    default=settings(home).get('model')
-    if default not in present:default=present[0] if present else MODELS[0]
-    pick=input('选择启动模型，输入 1 或 2。回车选择 '+default+'  ').strip()
-    if pick not in ('','1','2'):raise ValueError('无效的选择，已停止。')
-    model=MODELS[int(pick)-1] if pick else default
-    if model not in present:
-        print('下载约 '+('4.7 GB' if model==MODELS[0] else '9 GB')+'，保存在 '+str(winproc.models()))
-        if not yes('允许通过本机 Ollama 下载 '+model+' 吗？'):raise RuntimeError('未下载模型。完成下载后可重跑安装。')
-        winproc.pull(model)
-    m.local_weights(model)
-    return model
+            try:
+                result=subprocess.run([winget,'install','--exact','--id',name,'--source','winget'])
+                if result.returncode:print(name+' 安装器返回错误，请查看上方消息。')
+            except OSError:print('无法启动 WinGet。')
+    while True:
+        missing=needs()
+        if not missing:return
+        if 'Git.Git' in missing:print('Git for Windows（含 Git Bash）  https://git-scm.com/downloads/win')
+        if 'Anthropic.ClaudeCode' in missing:print('Claude Code 命令行  https://code.claude.com/docs/en/setup')
+        if input('安装完成后回车重新检测，输入 Q 退出。  ').strip().lower()=='q':
+            raise RuntimeError('未找到 '+', '.join(missing)+'。可稍后重新安装。')
+        if 'Anthropic.ClaudeCode' in missing:locate_cli(home)
+
 def addons(home):
     import media
     if media.available(home):return
@@ -221,31 +265,30 @@ def execute():
     release,data=prepared
     os.chdir(home)
     sys.path.insert(0,str(release/'app'))
-    import bridge
+    import bridge,winfs
+    load_cli_path(home,winfs)
     if mode=='rollback':
         if data['previous']==data['active']:raise RuntimeError('还没有可回退的上一个版本。')
         if not bridge.port_free():raise RuntimeError('请先关闭当前桥接面板。')
-        if yes('切换到上一份已校验的程序？保留模型和会话，数据格式不回退。'):
-            activate(home,release,data['model'])
+        if yes('切换到上一份已校验的程序？保留会话，数据格式不回退。'):
+            activate(home,release)
             print('切换完成，请运行 02-Start.cmd。')
         return
     if mode=='setup':
         if not bridge.port_free():raise RuntimeError('18468 已被使用。请先关闭已启动的桥接，再运行安装。')
-        packages()
-        model=model_choice(home)
+        packages(home)
+        print('正在检查 Claude Code 版本、卡片协议和文件权限，不发送对话…',flush=True)
+        bridge.offline(home)
         addons(home)
-        print('正在自检本机 Claude Code、卡片协议和文件权限…',flush=True)
-        bridge.offline(home,model)
         bridge.key(home)
-        activate(home,release,model)
+        activate(home,release)
         print('已安装至 '+str(home)+'。以后双击 02-Start.cmd 即可。',flush=True)
-    else:model=data['model']
     if mode=='check':
         import preflight
-        preflight.check(home,model)
+        preflight.check(home)
         return
     import panel
-    panel.run(home,model)
+    panel.run(home)
 if __name__=='__main__':
     try:execute()
     except KeyboardInterrupt:print('操作已取消。');sys.exit(1)

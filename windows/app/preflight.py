@@ -1,5 +1,5 @@
 """Run on the target PC, with a compact privacy-filtered diagnostic report."""
-import os, platform, sys, pathlib, threading, time, subprocess, tempfile, re
+import os, platform, sys, threading, subprocess, tempfile, re
 from pathlib import Path
 import bridge, winproc, winorigin, winfs, media
 from install import write
@@ -11,13 +11,17 @@ def workbuddy():
         if exe.is_file():return exe
     return None
 def version(exe):
-    if exe=='ollama':return '已找到'
-    r=subprocess.run([winproc.binary(exe),'--version'],stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,
-                     stderr=subprocess.STDOUT,cwd=Path(os.environ['SystemRoot'])/'System32',timeout=18,
+    path=winproc.binary(exe)
+    command=winproc.claude_command(path) if exe=='claude' else [path]
+    r=subprocess.run(command+['--version'],stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,
+                     stderr=subprocess.DEVNULL,cwd=Path(os.environ['SystemRoot'])/'System32' if os.name=='nt' else '/',timeout=18,
                      creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
-    match=re.search(rb'\b\d+\.\d+(?:\.\d+){0,3}\b',r.stdout)
-    return match[0].decode('ascii') if match else '已找到'
-def check(home,model):
+    if r.returncode:raise RuntimeError(f'{exe} --version 执行失败，退出码 {r.returncode}。')
+    pattern=rb'(?im)^\s*(?:Claude Code\s+)?v?(\d+\.\d+(?:\.\d+){0,3})\b' if exe=='claude' else rb'\b(\d+\.\d+(?:\.\d+){0,3})\b'
+    match=re.search(pattern,r.stdout)
+    if not match:raise RuntimeError(f'无法识别 {exe} --version 返回的版本号。')
+    return match[1].decode('ascii')
+def check(home):
     report=[]
     failures=[]
     def info(text):
@@ -72,18 +76,18 @@ def check(home,model):
         if media.analyze(buf.getvalue()).get('shape')!='圆形':raise RuntimeError('几何图形自检未通过。')
     def live():
         if not bridge.port_free():raise RuntimeError('请先点面板中的停止按钮再运行完整诊断，18468 已在使用。')
-        bridge.serve(home,model,None,threading.Event(),lambda k,t:info(t),diagnostic=True)
-    info('WB-LIVE-43-WIN  /  Windows '+platform.version()+'  /  '+platform.machine()+'  /  Python '+platform.python_version())
-    info('启动模型  '+model)
-    for name in ('git','bash','claude','ollama'):attempt(name,lambda n=name:version(n))
+        bridge.serve(home,bridge.CLI,None,threading.Event(),lambda k,t:info(t),diagnostic=True)
+    info('WB-LIVE-44-WIN  /  Windows '+platform.version()+'  /  '+platform.machine()+'  /  Python '+platform.python_version())
+    info('本次自检不发送对话。正式聊天沿用本机 Claude Code 的服务提供方，可能联网并产生费用。')
+    for name in ('git','bash','claude'):attempt(name,lambda n=name:version(n))
     attempt('Windows 当前用户进程',process)
     attempt('Windows TCP 进程校验',owner)
     attempt('WorkBuddy 默认路径和签名',identity,False)
     attempt('当前用户密钥',secret)
     attempt('NTFS 读写和替换',session)
     attempt('选配图片和 PDF 组件',media_check,False)
-    attempt('Claude Code 离线检查和会话存储',lambda:bridge.offline(home,model))
-    if not failures:attempt('本地端口及 Claude Code 真实推理',live)
+    attempt('Claude Code 离线检查和会话存储',lambda:bridge.offline(home))
+    if not failures:attempt('本地端口和密钥验证',live)
     info('必需项目未通过。' if failures else '必需项目通过。请另在 WorkBuddy 新任务中验证主聊天、项目和审批。')
     dest=home/'check.txt'
     write(dest,('\ufeff'+'\r\n'.join(report)+'\r\n').encode())

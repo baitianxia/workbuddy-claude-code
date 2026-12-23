@@ -1,16 +1,15 @@
 """Small native control panel. WorkBuddy remains the only conversation surface."""
-import os, queue, threading, webbrowser, time, ctypes
+import os, queue, threading, webbrowser, ctypes
 from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
-import bridge, winproc
-from install import MODELS
-def run(home,default):
+import bridge
+def run(home):
     if os.name=='nt':
         try:ctypes.windll.shcore.SetProcessDpiAwareness(1)
         except (OSError,AttributeError):pass
     root=tk.Tk()
-    root.title('WorkBuddy  ×  Claude Code    |    Windows 试用版 43')
+    root.title('WorkBuddy  ×  Claude Code    |    Windows 试用版 44')
     root.configure(bg='#f4f6f8')
     root.option_add('*Font',('Microsoft YaHei UI',10))
     styles=ttk.Style()
@@ -28,13 +27,12 @@ def run(home,default):
     def label(parent,text,color='#193144',size=10,bold=False,**args):
         return tk.Label(parent,text=text,font=('Microsoft YaHei UI',size,'bold' if bold else 'normal'),
                 bg=parent['bg'],fg=color,anchor='w',justify='left',**args)
-    label(work,'本机模型服务',size=16,bold=True).grid(row=0,column=0,sticky='w')
+    label(work,'Claude Code 连接服务',size=16,bold=True).grid(row=0,column=0,sticky='w')
     status=label(work,'正在检查…',color='#00735d',bold=True,wraplength=590)
     status.grid(row=1,column=0,sticky='ew',pady=(3,12))
     config=tk.Frame(work,bg='white',padx=14,pady=12)
     config.grid(row=2,column=0,sticky='ew')
     config.columnconfigure(1,weight=1)
-    model=tk.StringVar(value=default)
     project=tk.StringVar()
     message=tk.StringVar(value='只把连接密钥填进 WorkBuddy 的 API Key 字段，请勿发到聊天里。')
     def select():
@@ -45,9 +43,8 @@ def run(home,default):
     def demo():
         try:project.set(str(bridge.sample(home)))
         except Exception as exc:message.set(str(exc))
-    label(config,'启动模型').grid(row=0,column=0,sticky='w',padx=(0,12))
-    models=ttk.Combobox(config,state='readonly',textvariable=model,values=list(MODELS),width=18)
-    models.grid(row=0,column=1,sticky='w')
+    label(config,'聊天由本机 Claude Code 处理，沿用已有服务提供方，可能联网并产生费用。',
+          color='#546678',size=9,wraplength=550).grid(row=0,column=0,columnspan=3,sticky='ew')
     label(config,'项目目录').grid(row=1,column=0,sticky='w',pady=9)
     ttk.Entry(config,textvariable=project,state='readonly',width=43).grid(row=1,column=1,sticky='ew',pady=9)
     buttons=tk.Frame(config,bg='white')
@@ -56,34 +53,32 @@ def run(home,default):
     sample=ttk.Button(buttons,text='试用目录',command=demo)
     auto=ttk.Button(buttons,text='按任务自动识别',command=lambda:project.set(''))
     for button in (change,sample,auto):button.pack(side='left',padx=(0,6))
-    label(config,'在 WorkBuddy 新任务中打开同一目录。更换项目或模型前请先停服务。',color='#546678',size=9).grid(row=3,column=0,columnspan=3,sticky='w',pady=(9,0))
+    label(config,'在 WorkBuddy 新任务中打开同一目录。更换项目前请先停止服务。',color='#546678',size=9).grid(row=3,column=0,columnspan=3,sticky='w',pady=(9,0))
     actions=tk.Frame(work,bg=work['bg'])
     actions.grid(row=3,column=0,sticky='ew',pady=10)
     def notify(kind,info):events.put((kind,info))
     def enable(active):
         for w in (change,sample,auto,start,verify):w.config(state='disabled' if active else 'normal')
-        models.config(state='disabled' if active else 'readonly')
         halt.config(state='normal' if active else 'disabled')
     def start_it(diag=False):
         nonlocal current
         if current is not None:return
-        choice,pin=model.get(),project.get()
+        pin=None if diag else project.get()
         stop.clear()
         enable(True)
         status.config(text='正在准备…',fg='#485973')
         def job():
             try:
                 if diag:
-                    notify('starting','正在检查权限、卡片和本机 Claude Code…')
-                    bridge.offline(home,choice)
-                if not stop.is_set():bridge.serve(home,choice,pin,stop,notify,diagnostic=diag)
-                notify('done','自检通过。点击「启动」开始使用。' if diag and not stop.is_set() else '服务已停止。')
+                    notify('starting','正在检查本机 Claude Code、端口和密钥，不发送对话。')
+                    bridge.offline(home)
+                if not stop.is_set():bridge.serve(home,bridge.CLI,pin,stop,notify,diagnostic=diag)
+                notify('done','本机连接自检通过。点击「启动」后到 WorkBuddy 发送消息。' if diag and not stop.is_set() else '服务已停止。')
             except Exception as exc:
                 if stop.is_set():
                     notify('done','服务已停止。')
                     return
                 info=str(exc)[:210] or type(exc).__name__
-                if isinstance(exc,FileNotFoundError):info='未找到完整的本机模型。请切回已安装的模型或重跑 01-Setup.cmd。'
                 notify('error',info)
         current=threading.Thread(target=job,name='local-service')
         current.start()
@@ -93,7 +88,7 @@ def run(home,default):
         status.config(text='正在停止，等待本机进程退出…',fg='#485973')
     start=ttk.Button(actions,text='启动',command=start_it)
     halt=ttk.Button(actions,text='停止',command=halt_it)
-    verify=ttk.Button(actions,text='推理自检',command=lambda:start_it(True))
+    verify=ttk.Button(actions,text='连接自检',command=lambda:start_it(True))
     for b in (start,halt,verify):b.pack(side='left',padx=(0,8))
     ttk.Button(actions,text='下载 WorkBuddy ↗',command=lambda:webbrowser.open('https://www.workbuddy.cn/app-download/')).pack(side='right')
     link=tk.Frame(work,bg='white',padx=14,pady=10)

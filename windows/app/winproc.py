@@ -1,5 +1,6 @@
 """Native subprocess and model runtime for the Windows bridge (standard library)."""
 import contextlib
+from collections import ChainMap
 import ctypes
 import http.client
 import json
@@ -16,13 +17,116 @@ import time
 WINDOWS = os.name == "nt"
 LOCAL = "127.0.0.1"
 SUPPORTED = ("qwen2.5:7b", "qwen2.5:14b")
+CLI = "Claude Code"
+
+
+def _installed_path():
+    """Read PATH published by installers without changing this process's environment."""
+    if os.name != "nt":
+        return ""
+    import winreg
+    paths = []
+    for hive, key in ((winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
+                      (winreg.HKEY_CURRENT_USER, "Environment")):
+        try:
+            with winreg.OpenKey(hive, key) as reg:
+                value, kind = winreg.QueryValueEx(reg, "Path")
+                if kind in (winreg.REG_SZ, winreg.REG_EXPAND_SZ):
+                    paths.append(winreg.ExpandEnvironmentStrings(value))
+        except OSError:
+            continue
+    return ";".join(paths)
+
+
+def _local(p):
+    return (p.is_absolute() and not p.drive.startswith("\\\\") and ".." not in p.parts
+            and ";" not in str(p) and ":" not in str(p)[len(p.drive):])
+
+
+def _path_dirs(env):
+    seen = set()
+    for entry in env.get("PATH", "").split(";"):
+        folder = Path(entry.strip().strip('"'))
+        if _local(folder) and folder not in seen:
+            seen.add(folder)
+            yield folder
+
+
+def _pe(path):
+    # npm may leave a text stub at bin/claude.exe when postinstall did not run.
+    with path.open('rb') as f:
+        header = f.read(64)
+        if len(header) != 64 or not header.startswith(b'MZ'):
+            return False
+        f.seek(int.from_bytes(header[60:64], 'little'))
+        return f.read(4) == b'PE\0\0'
+
+
+def _package(folder, name):
+    manifest = folder / "package.json"
+    if manifest.resolve(strict=True) != manifest or not manifest.is_file():
+        return {}
+    with manifest.open("rb") as source:
+        data = source.read(131073)
+    if len(data) > 131072:
+        return {}
+    obj = json.loads(data)
+    return obj if isinstance(obj, dict) and obj.get("name") == name else {}
+
+
+def _npm_claude(env, home, cwd):
+    """Resolve the declared global npm entry point. Never parse or run npm shims."""
+    roaming = Path(env.get("APPDATA") or home / "AppData/Roaming")
+    roots = [Path(env.get("NPM_CONFIG_PREFIX", "").strip('"')), roaming / "npm"]
+    roots.extend(_path_dirs(env))
+    for prefix in dict.fromkeys(roots):
+        if not _local(prefix) or "node_modules" in (x.lower() for x in prefix.parts):
+            continue
+        try:
+            if prefix == cwd or prefix.resolve() == cwd:
+                continue
+            if prefix not in roots[:2] and not (prefix / "claude.cmd").is_file():
+                continue
+            scope = prefix.resolve(strict=True) / "node_modules/@anthropic-ai"
+            if not _local(scope) or scope == cwd:
+                continue
+            package = scope / "claude-code"
+            info = _package(package, "@anthropic-ai/claude-code")
+            bins = info.get("bin")
+            if not isinstance(bins, dict):
+                continue
+            entry = bins.get("claude")
+            if entry in ("cli.js", "./cli.js"):
+                script = package / "cli.js"
+                if script.is_file() and script.resolve(strict=True) == script and script.parent != cwd:
+                    _find("node", env, home, cwd)
+                    return str(script)
+            if entry not in ("bin/claude.exe", "./bin/claude.exe"):
+                continue
+            exe = package / "bin/claude.exe"
+            if exe.is_file() and exe.resolve(strict=True) == exe and exe.parent != cwd and _pe(exe):
+                return str(exe)
+            # The x64 binary can be nested or hoisted. Only use a matching
+            # platform dependency of this exact package, never a staging copy.
+            deps = info.get("optionalDependencies")
+            platform = "@anthropic-ai/claude-code-win32-x64"
+            if not isinstance(deps, dict) or not deps.get(platform):
+                continue
+            for base in (package / "node_modules", scope.parent):
+                exe = base / platform / "claude.exe"
+                if not exe.is_file() or exe.resolve(strict=True) != exe or exe.parent == cwd:
+                    continue
+                if _package(exe.parent, platform).get("version") == deps[platform] and _pe(exe):
+                    return str(exe)
+        except (OSError, ValueError, RuntimeError, OverflowError):
+            continue
 
 
 def _candidates(name, env, home):
     def locations(keys):
         for key in keys:
             value = env.get(key, "").strip('"')
-            if value and Path(value).is_absolute():
+            if value and _local(Path(value)):
                 yield Path(value)
     local = list(locations(["LOCALAPPDATA"])) or [home / "AppData/Local"]
     programs = list(locations(["ProgramW6432", "ProgramFiles", "ProgramFiles(x86)"]))
@@ -47,48 +151,71 @@ def _candidates(name, env, home):
                 yield d / (name + ".exe")
     # Do not use SearchPath, a shell, or a .cmd shim. In particular, bash.exe
     # from System32 launches WSL, which is not Git for Windows.
-    for entry in env.get("PATH", "").split(";"):
-        p = Path(entry.strip().strip('"'))
-        if not p.is_absolute():
-            continue
+    for p in _path_dirs(env):
         if name == "bash":
             if p.name.lower() in ("cmd", "bin"):
                 yield p.parent / "bin/bash.exe"
             continue
         yield p / (name + ".exe")
+    if name == "node":
+        for p in list(locations(["NVM_SYMLINK"])) + [d / "nodejs" for d in installed]:
+            yield p / "node.exe"
 
 
 def _find(name, env, home, cwd):
-    for p in _candidates(name, env, home):
-        if not p.is_absolute() or p.drive.startswith("\\\\") or ";" in str(p):
+    override = env.get("WB_CLAUDE_EXE", "").strip() if name == "claude" else ""
+    candidates = [Path(override.strip('"'))] if override else _candidates(name, env, home)
+    for p in candidates:
+        if not _local(p) or p.name.lower() != name + ".exe":
             continue
         try:
             if p.parent.resolve() == cwd or not p.is_file():
                 continue
             real = p.resolve(strict=True)
-            if real.parent == cwd or real.drive.startswith("\\\\") or real.suffix.lower() != ".exe":
+            if real.parent == cwd or not _local(real) or real.suffix.lower() != ".exe":
+                continue
+            if name == "claude" and any(part.lower() in ("anthropicclaude", "windowsapps") for part in real.parts):
+                continue  # Claude Desktop and its Microsoft Store execution aliases
+            if (override or name == "node") and not _pe(real):
                 continue
             if name == "bash" and not (real.parent.parent / "cmd/git.exe").is_file():
                 continue
             return str(real)
         except (OSError, ValueError, RuntimeError):
             continue
-    label = {"claude": "Claude Code", "ollama": "Ollama", "bash": "Git Bash", "git": "Git"}[name]
+    if override:
+        raise RuntimeError("WB_CLAUDE_EXE 无效。请选择本机 Claude Code 的 claude.exe。")
+    if name == "claude":
+        path = _npm_claude(env, home, cwd)
+        if path:
+            return path
+    label = {"claude": "Claude Code", "ollama": "Ollama", "bash": "Git Bash", "git": "Git", "node": "Node.js"}[name]
     raise RuntimeError("未找到 " + label + "。请安装后重新打开启动器。")
 
 
 def binary(name, installed=None):
-    """Discover only native executables, including fresh WinGet installs."""
-    if name not in ("claude", "ollama", "git", "bash"):
+    """Find a native executable or the official legacy npm cli.js for Node."""
+    if name not in ("claude", "ollama", "git", "bash", "node"):
         raise ValueError("未知依赖")
     if WINDOWS:
-        return _find(name, os.environ, Path.home(), Path.cwd().resolve())
+        # Preserve case-insensitive lookups (ProgramFiles etc.) on Windows.
+        path = os.environ.get("PATH", "") + ";" + _installed_path()
+        env = ChainMap({"PATH": path}, os.environ)
+        return _find(name, env, Path.home(), Path.cwd().resolve())
     default = {"claude": Path.home() / ".local/bin/claude", "ollama": Path("/usr/local/bin/ollama")}
     hint = installed or default.get(name)
     path = str(hint) if hint and Path(hint).is_file() else shutil.which(name)
     if not path or not os.access(path, os.X_OK):
         raise RuntimeError("未找到可执行文件 " + name + "。")
     return path
+
+
+def claude_command(path):
+    """Build argv for the entry point already resolved by binary('claude')."""
+    entry = Path(path)
+    if entry.name.lower() == 'cli.js' and entry.is_absolute():
+        return [binary('node'), str(path)]
+    return [str(path)]
 
 
 def models():

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""WorkBuddy to Claude Code and a local Ollama model on Windows. Native stream-json adapter."""
+"""WorkBuddy to the installed Claude Code CLI on Windows. Native stream-json adapter."""
 import argparse
 import contextlib
 import http.client
@@ -17,7 +17,7 @@ import time
 
 ROOT = Path.home()
 import winproc
-MODELS = winproc.models()
+CLI = winproc.CLI
 HOST = "127.0.0.1"
 WINDOW = "32768"
 
@@ -25,6 +25,7 @@ WINDOW = "32768"
 binary = winproc.binary
 
 def local_weights(model):
+    MODELS = winproc.models()
     family, tag = model.split(":")
     path = MODELS / "manifests/registry.ollama.ai/library" / family / tag
     if not path.is_file():
@@ -44,8 +45,33 @@ def local_weights(model):
 
 environment = winproc.environment
 
+def user_config():
+    value=os.environ.get("CLAUDE_CONFIG_DIR")
+    path=Path(value).expanduser() if value else Path.home()/".claude"
+    if not path.is_absolute() or ".." in path.parts or path.drive.startswith(chr(92)*2):
+        raise Blocked("请在 Claude Code 中使用本机绝对配置目录。")
+    return path
+
+
+def project_key(base):
+    return "wb-" + digest(str(Path(base).resolve()))[:32]
+
+
 def cli_env(temp, port, model):
     env = environment(temp, cli=True)
+    if model==CLI:
+        # CLI owns login, provider and model resolution. No credential file is
+        # read or copied by the bridge. Only forward the relevant process env.
+        names = {"HOME","USERPROFILE","HOMEDRIVE","HOMEPATH","LOCALAPPDATA","APPDATA",
+                 "HTTP_PROXY","HTTPS_PROXY","NO_PROXY","http_proxy","https_proxy","no_proxy",
+                 "NODE_EXTRA_CA_CERTS","SSL_CERT_FILE","SSL_CERT_DIR","CLAUDE_CODE_OAUTH_TOKEN",
+                 "CLAUDE_CODE_USE_BEDROCK","CLAUDE_CODE_USE_VERTEX","CLAUDE_CODE_USE_FOUNDRY",
+                 "AWS_PROFILE","AWS_REGION","AWS_DEFAULT_REGION","GOOGLE_APPLICATION_CREDENTIALS",
+                 "CLOUD_ML_REGION","CLAUDE_CODE_SUBAGENT_MODEL","CLAUDE_CODE_EFFORT_LEVEL"}
+        env.update({k:v for k,v in os.environ.items() if k in names or k.startswith("ANTHROPIC_")})
+        env.update(CLAUDE_CONFIG_DIR=str(user_config()),CLAUDE_CODE_PROJECT_DIR_NAME=project_key(temp),
+                   CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1",DISABLE_AUTOUPDATER="1")
+        return env
     env.update(CLAUDE_CONFIG_DIR=str(Path(temp) / "claude"),
                ANTHROPIC_BASE_URL=f"http://{HOST}:{port}", ANTHROPIC_API_KEY="ollama",
                ANTHROPIC_MODEL=model, CLAUDE_CODE_SUBAGENT_MODEL=model,
@@ -77,7 +103,7 @@ def api(port, path, data=None):
 
 @contextlib.contextmanager
 def server(ollama, temp, model):
-    with winproc.daemon(ollama, temp, MODELS, WINDOW) as (port, version, proc):
+    with winproc.daemon(ollama, temp, winproc.models(), WINDOW) as (port, version, proc):
         info = api(port, "/api/show", {"model": model})
         if (proc.poll() is not None or not isinstance(info, dict) or not info or
                 info.get("remote_host") or info.get("remote_model")):
@@ -491,7 +517,7 @@ def _real_desktop(sid,rid,meta,out,b):
         _live_log(b,'desktop_origin',client=client,reason=type(error).__name__)
         return False
 
-VERSION='WB-LIVE-43-WIN'
+VERSION='WB-LIVE-44-WIN'
 def digest(s):return hashlib.sha256(s.encode()).hexdigest()
 
 def live_tree(project):
@@ -527,6 +553,7 @@ class State:
         self.ts_known=False
         self.meta=meta
         self.base=base or Path(tempfile.mkdtemp(dir=b.temp))
+        self.cli_profile=getattr(b,'model',None)==CLI
         self.workspace=self.base/'chat'
         self.workspace.mkdir(mode=0o700,exist_ok=True)
         AcceptanceStore._private(self.workspace)
@@ -534,6 +561,7 @@ class State:
         self.lock,self.current,self.done=threading.Lock(),None,OrderedDict()
         self.mode,self.origin,self.pin='未连接',None,None
         self.session=None
+        self.cli_model=None
         self.planning=False
         self.seen=set()
         self.inventory={}
@@ -545,6 +573,7 @@ class State:
         self.timeline=[]
         self.undo40=None
         self.mode=mode
+        self.cli_model=None
         self.pin=self.origin=self.session=self.receipt=None
         self.planning=self.extensions=False
         self.config_ref=None
@@ -1207,7 +1236,7 @@ class _Repair:
                        '初测失败，修改完成，同一命令复测成功。')+'**\n\n')
             return None
         if self.phase in self.nudged or '无法继续' in text:
-            raise Blocked('本机模型未完成下一步，已停止。未收到成功的测试回执。')
+            raise Blocked('Claude Code 未完成下一步，已停止。未收到成功的测试回执。')
         self.nudged.add(self.phase)
         label={'test':'初测','inspect':'读取与分析','edit':'提出修改','retest':'复测'}[self.phase]
         turn.emit('\n\n**Claude Code 继续处理 · '+label+'**\n\n')
@@ -1393,7 +1422,9 @@ def details41_action(t,msg):
         lines.append('最近一次 CLI 结果 · '+(' · '.join(vals)+' tokens' if vals else '未返回 token 用量'))
         if 'duration_api_ms' in u:lines.append(f"CLI 返回的 API 用时（可能含历史请求） {u['duration_api_ms']/1000:.1f} 秒")
         if 'num_turns' in u:lines.append('CLI 轮次 '+str(u['num_turns']))
-        if 'usd' in u:
+        if getattr(t.st,'cli_profile',False):
+            lines.append((f"CLI 估算 {u['usd']:.6g} 美元。" if 'usd' in u else 'CLI 未提供费用。')+'实际费用以服务商账单为准。')
+        elif 'usd' in u:
             lines.append(f"CLI 估算 {u['usd']:.6g} 美元 · 本机推理，不代表实际账单。")
         else:lines.append('本机推理，CLI 未提供费用。')
     if msg in stats+ctx:
@@ -2447,6 +2478,10 @@ def _hist_file(directory,filename,sid,folder,full,check):
         if not valid:return None
         return sig
 
+def _history_root(st):
+    return user_config() if getattr(st,'cli_profile',False) else st.base/'claude'
+
+
 def _hist_scan(turn,scope,selected=None):
     from contextlib import ExitStack
     folder,_,base,*_=scope
@@ -2454,10 +2489,14 @@ def _hist_scan(turn,scope,selected=None):
     rows={}
     seen=set()
     fd=None
-    for name,private in ((base,True),('claude',False),('projects',True)):
-        try:fd=_hist_dir(fd,name,private)
-        except FileNotFoundError:return {}
-    for key in winfs.listing(fd,private=True):
+    native=getattr(turn.st,'cli_profile',False)
+    try:
+        fd=_hist_dir(None,_history_root(turn.st),False)
+        fd=_hist_dir(fd,'projects',not native)
+    except FileNotFoundError:return {}
+    # Only inspect the task's own project namespace, never the user's CLI sessions.
+    for key in ([project_key(base)] if native else winfs.listing(fd,private=True)):
+        if native and not os.path.lexists(fd/key):return {}
         turn.check()
         meta=(fd/key).lstat()
         if not stat.S_ISDIR(meta.st_mode):continue
@@ -3226,7 +3265,7 @@ def _fp_finish(job):
 def _fp_backup(s,filename):
     if filename is None:return None
     _fp_assert(type(filename) is str and re.fullmatch(r'[0-9a-f]{16}@v[1-9][0-9]{0,8}',filename))
-    directory=s.base/'claude'/'file-history'/s.session
+    directory=_history_root(s)/'file-history'/s.session
     _fp_assert(directory.resolve(strict=True)==directory)
     _x_dir(directory.parent)
     _x_dir(directory)
@@ -3236,7 +3275,7 @@ def _fp_snapshot(t,scope,uid):
     s=t.st
     row=_hist_scan(t,scope,s.session).get(s.session)
     _fp_assert(row and row[1][2]<=48*1024*1024)
-    p=s.base/'claude'/'projects'/row[0]/(s.session+'.jsonl')
+    p=_history_root(s)/'projects'/row[0]/(s.session+'.jsonl')
     _fp_assert(p.resolve(strict=True)==p)
     picked=None
     anchors=0
@@ -3273,7 +3312,7 @@ def _fp_snapshot(t,scope,uid):
                 filename=ref['backupFileName']
                 if filename is not None:
                     _fp_assert(type(filename) is str and re.fullmatch(r'[0-9a-f]{16}@v[1-9][0-9]{0,8}',filename))
-                    backup=s.base/'claude'/'file-history'/s.session/filename
+                    backup=_history_root(s)/'file-history'/s.session/filename
                     _fp_assert(backup.resolve()==backup)
                     if backup.exists():
                         winfs.secure(backup)
@@ -3385,6 +3424,7 @@ _MODEL41_NAMES=frozenset(('/model','/effort','模型状态','切换模型','模�
 _MODEL41_UNSUPPORTED='这两款本地 Qwen2.5 模型不支持 Claude 的 effort 参数，未更改推理强度。'
 
 def _model41(st,b):
+    if getattr(b,'model',None)==CLI:return CLI
     current=getattr(st,'model41',None)
     if current is not None and current not in _MODELS41.values():
         raise Blocked('模型选择记录无效，未启动 CLI。')
@@ -3404,10 +3444,23 @@ def _probe41(b,name):
     except (OSError,ValueError,TypeError,KeyError,RuntimeError,AttributeError,http.client.HTTPException):
         raise Blocked('无法核实 '+name+' 的本机权重与服务。已停止，不下载或转用其他模型。') from None
 
+def _cli_model(value):
+    if isinstance(value,str) and re.fullmatch(r'[A-Za-z0-9_./+:@-]{1,140}(?:\[[0-9]+[kKmM]\])?',value):
+        return value
+    return None
+
+
 def _model41_event(job,e):
     # Replay and subagent messages are not evidence for the new main answer.
     if e.get('isReplay') or e.get('is_replay') or e.get('parent_tool_use_id'):return
     typ=e.get('type')
+    if getattr(job,'model41',None)==CLI:
+        if typ=='assistant':
+            job.reported_model=_cli_model((e.get('message') or {}).get('model')) or getattr(job,'reported_model',None)
+        elif typ=='result' and e.get('subtype')=='success' and not e.get('is_error') and not getattr(job,'_query41',False):
+            name=getattr(job,'reported_model',None)
+            if name:job.st.last_model41=(job.session,name)
+        return
     if typ=='result':
         if e.get('subtype')!='success' or e.get('is_error'):return
         usage=e.get('modelUsage') or {}
@@ -3437,6 +3490,11 @@ def model41_action(t,msg):
     value=parts[1].lower() if len(parts)==2 else ''
     s,b=t.st,t.bridge
     current=_model41(s,b)
+    if current==CLI:
+        last=getattr(s,'last_model41',None)
+        reported=last[1] if last and last[0]==s.session else getattr(s,'cli_model',None)
+        return ('跟随 Claude Code 的用户配置。'+('最近上报的模型为 '+reported+'。' if reported else '当前会话尚无模型回执。')
+                +'如需更换模型或调整推理强度，请在 Claude Code 中设置。')
     if cmd in ('/effort','思考强度','推理强度'):
         return '当前模型 '+current+'。'+_MODEL41_UNSUPPORTED
     if cmd=='模型状态' or value in ('status','状态','list','列表'):
@@ -3526,8 +3584,15 @@ class Native:
         env['CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING']='1'
         self.settings=config_apply(self.st,self.tools,extra)
         self.ask=self.settings['permissions']['ask']
-        opts=[self.b.claude,'--restricted','--strict-mcp-config','--setting-sources','',
-              '--no-chrome','--model',self.model41,'--tools',','.join(sorted(self.tools)),
+        opts=winproc.claude_command(self.b.claude)
+        if self.model41==CLI:
+            # --restricted ignores the user's login-provider settings. Limit
+            # settings to the user, disable customizations, retain the SDK hook,
+            # explicit tool list, CLI manual mode and the approval handshake.
+            opts+=['--setting-sources','user','--safe-mode']
+        else:
+            opts+=['--restricted','--setting-sources','','--model',self.model41]
+        opts+=['--strict-mcp-config','--no-chrome','--tools',','.join(sorted(self.tools)),
               '--permission-mode','plan' if self.st.planning else 'manual',
               '--permission-prompts','host','--permission-prompt-tool','stdio',
               '--settings',json.dumps(self.settings),'--replay-user-messages',
@@ -3543,7 +3608,7 @@ class Native:
                 'For tests or edits call the available native tools and wait for results. Never end with only a promise to act. '
                 'WorkBuddy handles permission prompts separately. Never claim an unexecuted action succeeded.']
         if extra:opts+=list(extra.args)
-        else:opts+=['--safe-mode']
+        elif self.model41!=CLI:opts+=['--safe-mode']
         if self.resume:opts+=['--resume',self.resume]
         if getattr(turn,'history_at',None):opts+=['--resume-session-at',turn.history_at]
         if self.fork_id:opts+=['--fork-session','--session-id',self.fork_id]
@@ -3768,6 +3833,8 @@ class Native:
         effective=self.rpc('get_settings').get('effective',{})
         config_verify(self.settings,effective)
         perms=effective.get('permissions',{})
+        if getattr(self,'model41',None)==CLI and perms.get('allow'):
+            raise Blocked('Claude Code 的预授权规则与逐次审批冲突。请检查用户设置 permissions.allow。未发送消息。')
         if not set(self.ask).issubset(set(perms.get('ask',[]))) or perms.get('allow') or effective.get('disableAllHooks'):
             raise Blocked('CLI 未确认逐次审批规则，未发送用户消息。')
         if self.servers:
@@ -3781,7 +3848,7 @@ class Native:
 
     def initialize(self,e):
         active=set(e.get('tools',[]))
-        if ((self.session and self.session!=e.get('session_id')) or e.get('model')!=self.model41 or Path(e.get('cwd','')).resolve()!=self.folder
+        if ((self.session and self.session!=e.get('session_id')) or (self.model41!=CLI and e.get('model')!=self.model41) or Path(e.get('cwd','')).resolve()!=self.folder
             or e.get('permissionMode') not in (('plan',) if self.st.planning else ('manual','default'))
             or not e.get('session_id') or not AcceptanceStore._valid_session(e['session_id'])
             or (self.resume and (self.fork_id or self.resume)!=e['session_id'])):
@@ -3792,6 +3859,7 @@ class Native:
             raise Blocked('CLI 注册了授权范围外的工具。')
         self.active=active
         self.session=e['session_id']
+        if getattr(self,'model41',None)==CLI:self.st.cli_model=_cli_model(e.get('model'))
         self.st.inventory={k:[v for v in e.get(k,[]) if type(v) is str and v.isprintable()]
             for k in ('tools','skills','agents','slash_commands')}
         self.st.inventory['mcp']=sorted(self.servers)
@@ -3876,11 +3944,11 @@ class Native:
                     _d41_collect(self,e,ok,done,prompt)
                 _live_log(self.b,'native_result',ok=bool(ok),task=self.label,final=done,
                           tools=total['tools'],completed=total['completed'],errors=total['errors'])
-                if not ok:raise Blocked('Claude Code 本轮未完成，请核对工具结果和本机模型状态。')
+                if not ok:raise Blocked('Claude Code 本轮未完成，请核对工具结果和 Claude Code 的登录或服务状态。')
                 tail=self.ev.finish(result if isinstance(result,str) else '')
                 if tail:self.turn.emit(tail)
                 if not self.ev.has_text and not tail and not self.ev.uses and not self.ev.compacted:
-                    self.turn.emit('本机模型未返回正文。')
+                    self.turn.emit('Claude Code 未返回正文。')
                 if done:
                     if getattr(self,'_show41',''):self.turn.emit('\n\n'+self._show41)
                     return
@@ -3910,7 +3978,7 @@ class Native:
 # launches a CLI process or substitutes free-form text for an option.
 _S41_GROUPS=(
     ('模型与用量',(
-        ('/model','查看或选择本机模型'),
+        ('/model','查看模型状态'),
         ('/effort','查看推理强度支持情况'),
         ('/usage','查看本机会话用量'),
         ('/cost','查看费用说明'),
@@ -4204,7 +4272,7 @@ def _a41_data(t,root,ref,pin):
             fields.append('已识别 '+str(len(info['ocr']))+' 字符'+('（部分文字被截断）' if info.get('truncated') else ''))
             entry['ocr_text']=info['ocr']
         elif not info.get('shape'):
-            raise Blocked('没有取得可靠的文字或几何信息。当前本机模型不支持直接识图，未将图片交给模型。')
+            raise Blocked('没有取得可靠的文字或几何信息。当前桥接不直接发送原图，未将图片交给模型。')
         entry['local_image_analysis']='，'.join(fields)
         note+=' · 本机图像分析 · '+entry['local_image_analysis']
     elif ext=='.pdf':
@@ -4552,7 +4620,7 @@ class Turn:
 
 _HELP="""**WorkBuddy · Claude Code**
 
-「命令」打开命令目录，「命令 /mo」补全命令。用「切换模型」「模型状态」「思考强度」管理当前任务的本机模型。
+「命令」打开命令目录，「命令 /mo」补全命令。用「模型状态」查看 Claude Code 返回的模型信息。
 「选择文件 问题」或「附件 文件名 问题」引用项目材料。可指定 @note.txt#L1-L2，也可在 WorkBuddy 选图片。核对后仅分析，不开启工具。
 「工具详情」「用量统计」「上下文详情」查看最近一次调用。发送 /context 刷新用量，/compact 压缩会话。
 
@@ -4786,7 +4854,7 @@ def _ts_read(t,sid,at=None,want_user=None):
     if not row:raise Blocked(_TS_FAIL)
     key,stamp=row
     if stamp[2]>64*1024*1024:raise Blocked(_TS_FAIL)
-    f=scope[2]/'claude'/'projects'/key/(sid+'.jsonl')
+    f=_history_root(t.st)/'projects'/key/(sid+'.jsonl')
     if f.resolve(strict=True)!=f:raise Blocked(_TS_FAIL)
     last=None
     found=False

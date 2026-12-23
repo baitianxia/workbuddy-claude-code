@@ -8,6 +8,7 @@ on:
       - 'packages/SHA256SUMS'
       - 'tests/test_windows*.py'
       - 'tests/windows_ci.py'
+      - 'tests/windows_cli_smoke.py'
       - '.github/workflows/windows-install.yml'
   workflow_dispatch:
 permissions:

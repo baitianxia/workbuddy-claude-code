@@ -246,42 +246,111 @@ def _strict_pairs(items):
     return data
 
 
-def _manifest(root, sid, rid, meta, secure, read):
-    """Auto-discovery needs both a task record and a matching immutable file tree."""
+def _has_task(root, sid, secure):
+    """WorkBuddy 5.13 stores task state in workspace/sessions/<sid>."""
     ws = root.parent / 'workspace'
     secure(ws, directory=True)
-    with os.scandir(ws) as entries:
+    for parent in (ws / 'sessions', ws):
+        try:
+            if parent != ws:
+                secure(parent, directory=True)
+            secure(parent / sid, directory=True)
+            return True
+        except FileNotFoundError:
+            continue
+    return False
+
+
+def _task_request(root, sid, rid, meta, secure):
+    """Check an exact local request when its file tree is not yet available.
+
+    A new task can receive an approval before WorkBuddy saves a tree. Its
+    project history already has the user request with a server-supplied cwd.
+    Never infer a path from a group name, chat text or a previous request.
+    """
+    import winfs
+    projects = root.parent / 'projects'
+    secure(projects, directory=True)
+    record = None
+    with os.scandir(projects) as entries:
         for index, entry in enumerate(entries):
-            if index > 8192:
+            if index >= 8192:
                 return False
             if not entry.is_dir(follow_symlinks=False):
                 continue
+            group = projects / entry.name
             try:
-                parent = ws / entry.name
-                secure(parent, directory=True)
-                secure(parent if entry.name == sid else parent/sid, directory=True)
-                break
+                secure(group, directory=True)
             except _DIR_ERROR:
                 continue
-        else:
-            return False
-    secure(root, directory=True)
-    m = json.loads(read(root/(sid + '.json'), 2**20), object_pairs_hook=_strict_pairs)
+            candidate = group / (sid + '.jsonl')
+            if not os.path.lexists(candidate):
+                continue
+            if record is not None:
+                return False
+            record = candidate
+    if record is None:
+        return False
+
+    # Bound local I/O even on an old project. Only parse complete user records
+    # containing this request ID. No content field is used, copied or logged.
+    found = False
+    with winfs.reading(record) as (stream, info):
+        limit = 4 * 1024 * 1024
+        start = max(0, info.st_size - limit)
+        if start:
+            stream.seek(start-1)
+            stream.readline(limit+1)
+        needle = rid.encode('ascii')
+        while stream.tell() < info.st_size:
+            line = stream.readline(info.st_size-stream.tell())
+            if not line:
+                return False
+            if needle not in line or not line.endswith(b'\n'):
+                continue
+            row = json.loads(line, object_pairs_hook=_strict_pairs)
+            if row.get('type') != 'message' or row.get('role') != 'user':
+                continue
+            provider = row.get('providerData')
+            if (not isinstance(provider, dict) or provider.get('startsNewUserRequest') is not True
+                    or provider.get('conversationRequestId') != rid):
+                continue
+            cwd = windows_path(row.get('cwd'))
+            if (row.get('sessionId') != sid or not cwd or
+                    PureWindowsPath(cwd) != PureWindowsPath(meta)):
+                return False
+            found = True
+    return found
+
+
+def _manifest(root, sid, rid, meta, secure, read):
+    """Bind only this task and request. A conflicting tree always fails closed."""
+    if not _has_task(root, sid, secure):
+        return False
+    try:
+        secure(root, directory=True)
+        raw = read(root/(sid + '.json'), 2**20)
+    except FileNotFoundError:
+        return _task_request(root, sid, rid, meta, secure)
+    m = json.loads(raw, object_pairs_hook=_strict_pairs)
     if type(m) != dict or type(m.get('version')) != int or m.get('version') != 1:
         return False
     rows = m['requests']
-    if not isinstance(rows, dict) or not rows:
+    if not isinstance(rows, dict):
         return False
-    row = rows[rid] if rid in rows else max(rows.values(), key=lambda r:r['createdAt'])
-    tree = row['tree']
+    if rid not in rows:
+        return _task_request(root, sid, rid, meta, secure)
+    tree = rows[rid]['tree']
     if not isinstance(tree, str) or not re.fullmatch('[0-9a-f]{64}', tree):
         return False
     raw = read(root/'trees'/(tree + '.json'), 16*1024*1024)
     if hashlib.sha256(raw).hexdigest() != tree:
         return False
     nodes = json.loads(raw, object_pairs_hook=_strict_pairs)
-    if not isinstance(nodes, list) or not nodes:
+    if not isinstance(nodes, list):
         return False
+    if not nodes:
+        return _task_request(root, sid, rid, meta, secure)
     base = PureWindowsPath(meta)
     for node in nodes:
         name = node['name']
@@ -309,43 +378,21 @@ def project_root(meta, bridge, home, skip, markers, engine, secure):
         for protected in (Path(bridge.temp).parent, Path(engine).resolve().parent):
             if path == protected or protected in path.parents or path in protected.parents:
                 return None
-        pin = getattr(bridge, 'pinned_project', None)
-        if pin is not None and path != Path(pin):
-            return None
         secure(path, directory=True)
         resolved = path.resolve(strict=True)
         if resolved != path:
             return None
-        if pin is not None:
-            return resolved
-        # Only consult project markers after automatic manifest verification.
-        for marker in markers:
-            item = resolved / marker
-            if item.exists():
-                try:
-                    secure(item, directory=(marker == '.git' and item.is_dir()))
-                    return resolved
-                except _DIR_ERROR:
-                    continue
-        with os.scandir(resolved) as entries:
-            for i, entry in enumerate(entries):
-                if i >= 1024:
-                    break
-                if entry.name.startswith('.') or not entry.is_file(follow_symlinks=False):
-                    continue
-                if Path(entry.name).suffix.casefold() in (
-                        '.py','.go','.rs','.js','.java','.ts','.cpp','.cs','.rb','.php','.swift','.c','.kt'):
-                    secure(resolved / entry.name)
-                    return resolved
+        # The WorkBuddy task determines the folder. Empty folders and ordinary
+        # documents are valid too. Never enumerate user files to infer intent.
+        return resolved
     except _DIR_ERROR:
         return None
-    return None
 
 
 def desktop_request(sid, rid, requested, out, bridge, *, peer, root, manifests, secure, read):
     """Only a signed WorkBuddy request may receive controls. A project needs a separate proof."""
     reject = (False, None, '身份核验失败。请使用官方 Windows WorkBuddy 主聊天框和本机配置的密钥。')
-    if not (_UID.fullmatch(sid) and _RID.fullmatch(rid)):
+    if not (isinstance(sid, str) and isinstance(rid, str) and _UID.fullmatch(sid) and _RID.fullmatch(rid)):
         return reject
     try:
         handler = out.h
@@ -354,18 +401,15 @@ def desktop_request(sid, rid, requested, out, bridge, *, peer, root, manifests, 
     except _DIR_ERROR:
         return reject
     try:
-        pin = getattr(bridge,'pinned_project',None)
+        requested = windows_path(requested)
         if not requested:
-            return True, None, ('请在 WorkBuddy 新建任务并打开启动时绑定的目录。' if pin else '')
-        if pin is not None:
-            if PureWindowsPath(requested) != PureWindowsPath(str(pin)):
-                return True, None, '所选项目与启动器绑定目录不同。请在新任务中打开相同的目录。'
-        elif not _manifest(manifests, sid, rid, requested, secure, read):
-            return True, None, '缺少匹配的 WorkBuddy 项目清单。请用启动器绑定项目，在新任务中打开相同目录。'
+            return True, None, '未取得工作目录。请在 WorkBuddy 新建任务，点击「选择分组」→「选择本地文件夹」。'
+        if not _manifest(manifests, sid, rid, requested, secure, read):
+            return True, None, '无法确认本次请求的工作目录。请在 WorkBuddy 新建任务，通过「选择分组」选择本地文件夹。'
         folder = root(requested, bridge)
         if not folder:
             return True, None, '项目目录未通过检查。请选择用户目录下独立、无链接的项目文件夹。'
         return True, str(folder), ''
     except _DIR_ERROR:
-        return True, None, '项目记录无法核对。请在启动器绑定项目，并在 WorkBuddy 新建任务选择相同目录。'
+        return True, None, '任务记录无法核对。请在 WorkBuddy 新建任务，通过「选择分组」选择本地文件夹。'
 

@@ -462,7 +462,7 @@ def _windows_request(sid,rid,wanted,out,b):
     out.win_origin=(sid,rid,ok,meta)
     out.win_notice=hint
     _live_log(b,'desktop_origin',client='workbuddy' if ok else 'unverified',
-              source='pinned' if getattr(b,'pinned_project',None) else 'tree',match=bool(meta))
+              source='workbuddy',match=bool(meta))
     return ok,meta,hint
 
 def _real_desktop(sid,rid,meta,out,b):
@@ -517,7 +517,7 @@ def _real_desktop(sid,rid,meta,out,b):
         _live_log(b,'desktop_origin',client=client,reason=type(error).__name__)
         return False
 
-VERSION='WB-LIVE-45-WIN'
+VERSION='WB-LIVE-46-WIN'
 def digest(s):return hashlib.sha256(s.encode()).hexdigest()
 
 def live_tree(project):
@@ -4538,7 +4538,7 @@ class Turn:
             return '已切换到空白上下文。'
         root=_real_root(st.meta,b) if self.desktop_proof else None
         if explicit or (st.mode=='未连接' and root):
-            if not root:return getattr(self,'win_notice','') or '没有核实到 WorkBuddy 选中的独立项目，请在新任务中选择可信代码目录。'
+            if not root:return getattr(self,'win_notice','') or '未核实工作目录。请在 WorkBuddy 新建任务，通过「选择分组」选择本地文件夹。'
             note=self.select_mode(root)
             if explicit or self.refused:return note
             self.emit(note+'\n\n')
@@ -4687,7 +4687,9 @@ def _diagnostic(turn,cmd):
            '原生会话　'+(st.session[:8]+'…' if st.session else '尚未启动')]
     if _real_active(st):lines.append('项目　'+str(_scope(st,turn.bridge)))
     elif getattr(turn,'win_notice',''):lines.append('当前仅对话。'+turn.win_notice)
-    elif _WIN_ORIGIN and st.meta:lines.append('如需使用当前目录请发送「连接项目」，再核对权限。')
+    elif _WIN_ORIGIN and st.meta and turn.desktop_proof:
+        lines.append('WorkBuddy 工作目录　'+st.meta+'（尚未授权）')
+        lines.append('如需使用这个目录，请发送「连接项目」并核对授权卡。')
     if st.receipt:
         r=st.receipt
         lines.append(_receipt_text(r))

@@ -1,8 +1,7 @@
 """Small native control panel. WorkBuddy remains the only conversation surface."""
 import os, queue, threading, webbrowser, ctypes
-from pathlib import Path
 import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
+from tkinter import messagebox, ttk
 import bridge
 def run(home,hidden=False):
     from instance import PanelEvent
@@ -10,6 +9,8 @@ def run(home,hidden=False):
         if not event.owner:
             if not hidden:event.show()
             return
+        # A launcher can have passed its checks immediately before uninstall.
+        if not (home/'active.json').is_file():return
         _run(home,hidden,event)
 
 def _run(home,hidden,event):
@@ -18,7 +19,7 @@ def _run(home,hidden,event):
         except (OSError,AttributeError):pass
     root=tk.Tk()
     if hidden:root.withdraw()
-    root.title('WorkBuddy  ×  Claude Code    |    Windows 试用版 45')
+    root.title('WorkBuddy  ×  Claude Code    |    Windows 试用版 46')
     root.configure(bg='#f4f6f8')
     root.option_add('*Font',('Microsoft YaHei UI',10))
     styles=ttk.Style()
@@ -41,38 +42,21 @@ def _run(home,hidden,event):
     status.grid(row=1,column=0,sticky='ew',pady=(3,12))
     config=tk.Frame(work,bg='white',padx=14,pady=12)
     config.grid(row=2,column=0,sticky='ew')
-    config.columnconfigure(1,weight=1)
-    project=tk.StringVar()
     message=tk.StringVar(value='只把连接密钥填进 WorkBuddy 的 API Key 字段，请勿发到聊天里。')
-    def select():
-        p=filedialog.askdirectory(title='选择本机用户目录下的项目',mustexist=True,initialdir=Path.home())
-        if p:
-            try:project.set(str(bridge.pin_path(home,p)))
-            except Exception as exc:messagebox.showerror('无法绑定项目',str(exc),parent=root)
-    def demo():
-        try:project.set(str(bridge.sample(home)))
-        except Exception as exc:message.set(str(exc))
-    label(config,'聊天由本机 Claude Code 处理，沿用已有服务提供方，可能联网并产生费用。',
-          color='#546678',size=9,wraplength=550).grid(row=0,column=0,columnspan=3,sticky='ew')
-    label(config,'项目目录').grid(row=1,column=0,sticky='w',pady=9)
-    ttk.Entry(config,textvariable=project,state='readonly',width=43).grid(row=1,column=1,sticky='ew',pady=9)
-    buttons=tk.Frame(config,bg='white')
-    buttons.grid(row=2,column=1,sticky='w')
-    change=ttk.Button(buttons,text='选择目录…',command=select)
-    sample=ttk.Button(buttons,text='试用目录',command=demo)
-    auto=ttk.Button(buttons,text='按任务自动识别',command=lambda:project.set(''))
-    for button in (change,sample,auto):button.pack(side='left',padx=(0,6))
-    label(config,'在 WorkBuddy 新任务中打开同一目录。更换项目前请先停止服务。',color='#546678',size=9).grid(row=3,column=0,columnspan=3,sticky='w',pady=(9,0))
+    label(config,'工作目录跟随 WorkBuddy 当前任务',bold=True).grid(row=0,column=0,sticky='w')
+    label(config,'在 WorkBuddy「新建任务」的「选择分组」中选择本地文件夹。项目授权在聊天中确认。',
+          color='#546678',size=9,wraplength=550).grid(row=1,column=0,sticky='w',pady=(4,0))
+    label(config,'聊天沿用本机 Claude Code 的服务提供方，可能联网并产生费用。',
+          color='#546678',size=9,wraplength=550).grid(row=2,column=0,sticky='w',pady=(4,0))
     actions=tk.Frame(work,bg=work['bg'])
     actions.grid(row=3,column=0,sticky='ew',pady=10)
     def notify(kind,info):events.put((kind,info))
     def enable(active):
-        for w in (change,sample,auto,start,verify):w.config(state='disabled' if active else 'normal')
+        for w in (start,verify):w.config(state='disabled' if active else 'normal')
         halt.config(state='normal' if active else 'disabled')
     def start_it(diag=False):
         nonlocal current
-        if current is not None:return
-        pin=None if diag else project.get()
+        if closing or current is not None:return
         stop.clear()
         enable(True)
         status.config(text='正在准备…',fg='#485973')
@@ -81,7 +65,7 @@ def _run(home,hidden,event):
                 if diag:
                     notify('starting','正在检查本机 Claude Code、端口和密钥，不发送对话。')
                     bridge.offline(home)
-                if not stop.is_set():bridge.serve(home,bridge.CLI,pin,stop,notify,diagnostic=diag)
+                if not stop.is_set():bridge.serve(home,bridge.CLI,stop,notify,diagnostic=diag)
                 notify('done','本机连接自检通过。点击「启动」后到 WorkBuddy 发送消息。' if diag and not stop.is_set() else '服务已停止。')
             except Exception as exc:
                 if stop.is_set():
@@ -119,7 +103,6 @@ def _run(home,hidden,event):
         label(link,title).grid(row=i,column=0,sticky='w',padx=(0,10))
         label(link,value,color='#31495c',size=9).grid(row=i,column=1,sticky='w')
         ttk.Button(link,text='复制',width=6,command=lambda t=title,g=get:copy(t,g)).grid(row=i,column=2,sticky='e',pady=2)
-    ttk.Button(config,text='复制目录',width=8,command=lambda:copy('目录',project.get) if project.get() else message.set('自动识别模式请在 WorkBuddy 中选择项目。')).grid(row=1,column=2,padx=(6,0))
     label(work,'',color='#526675',size=9,textvariable=message,wraplength=590).grid(row=5,column=0,sticky='ew',pady=(9,0))
     label(work,'点 × 转入后台。双击 02-Start.cmd 找回面板。点击「退出」结束后台进程。',size=9).grid(row=6,column=0,sticky='ew',pady=(3,0))
     def show():
@@ -135,7 +118,11 @@ def _run(home,hidden,event):
             closing=True
             halt_it()
     def poll():
-        nonlocal current
+        nonlocal current,closing
+        if event.stop_requested() and not closing:
+            closing=True
+            if current is None:root.destroy();return
+            halt_it()
         if event.requested():show()
         while not events.empty():
             k,text=events.get_nowait()
@@ -152,7 +139,6 @@ def _run(home,hidden,event):
         import tray
         cleanup=tray.attach(root,show,closing_now)
     except Exception:cleanup=None
-    demo()
     root.after(150,start_it)
     root.after(100,poll)
     try:root.mainloop()

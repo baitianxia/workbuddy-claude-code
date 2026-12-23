@@ -40,13 +40,12 @@ def engine(path,rev,blob):
     return mod
 
 class Manager:
-    def __init__(self,engine_path,home,project,claude,port,model,*,acceptance=True,pin=None):
+    def __init__(self,engine_path,home,project,claude,port,model,*,acceptance=True):
         self.path=Path(engine_path).absolute()
         self.home=Path(home).resolve()
         self.project=Path(project).resolve(strict=True)
         self.claude,self.port,self.model=claude,port,model
         self.acceptance=acceptance
-        self.pinned_project=pin
         self.mutex=threading.RLock()
         self.active=0
         self.generation=1
@@ -75,7 +74,6 @@ class Manager:
         b=module.One(self.store.root if self.store else self.home,self.claude,self.port,self.project,self.model)
         b.faults=set()
         b.live=self.acceptance
-        b.pinned_project=self.pinned_project
         b.restart=None
         b.install_home=self.home
         if self.store:b.store=self.store

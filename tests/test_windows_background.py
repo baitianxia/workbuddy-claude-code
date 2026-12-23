@@ -13,6 +13,104 @@ import install, instance
 sys.path.pop(0)
 
 
+class Shutdown(unittest.TestCase):
+    """Use native user-local events in Windows CI and a kernel stub elsewhere."""
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.home = Path(temp.name).resolve()
+        if os.name != 'nt':
+            self.stub_events()
+
+    def stub_events(self):
+        events = {}
+
+        def opened(event, home, action, create=False):
+            key = (home, action)
+            event.owner = create and key not in events
+            event.handle = key if create or key in events else None
+            if event.handle:
+                events.setdefault(key, [0, False])[0] += 1
+
+        def close(event):
+            if event.handle:
+                item = events[event.handle]
+                item[0] -= 1
+                if not item[0]:
+                    del events[event.handle]
+                event.handle = None
+
+        def signal(event):
+            events[event.handle][1] = True
+
+        def requested(event):
+            item = events[event.handle]
+            flag, item[1] = item[1], False
+            return flag
+
+        self.addCleanup(self.assertEqual, events, {})
+        self.enterContext(patch.multiple(instance._Event, __init__=opened,
+                                         close=close, signal=signal, requested=requested))
+
+    def test_stop_only_our_panel_then_wait_for_port_and_block_new_launches(self):
+        with instance.PanelEvent(self.home, create=True) as current, \
+                instance.PanelEvent(self.home/'other', create=True) as other:
+            self.assertTrue(current.owner and other.owner)
+            def exit_after_signal(_):
+                if current.handle:
+                    self.assertTrue(current.stop_requested())
+                    self.assertFalse(current.requested())
+                    current.close()
+            def port_free():
+                self.assertFalse(current.handle)
+                return next(port)
+            port = iter((False, True))
+            with patch.object(instance.time, 'sleep', side_effect=exit_after_signal) as wait, \
+                    instance.shutdown(self.home, port_free):
+                self.assertEqual(wait.call_count, 2)
+                with instance.PanelEvent(self.home, create=True) as duplicate:
+                    self.assertFalse(duplicate.owner)
+                with self.assertRaisesRegex(RuntimeError, '另一卸载窗口'):
+                    with instance.shutdown(self.home, lambda: True):
+                        self.fail('second uninstaller was allowed to run')
+            self.assertFalse(other.stop_requested())
+            self.assertFalse(other.requested())
+            self.assertFalse(instance.existing(self.home))
+
+    def test_v45_panel_is_restored_for_manual_exit_only(self):
+        with instance._Event(self.home, 'Panel', create=True) as legacy:
+            with self.assertRaisesRegex(RuntimeError, '旧版面板'):
+                with instance.shutdown(self.home, lambda: True, timeout=0):
+                    self.fail('legacy panel was treated as stopped')
+            self.assertTrue(legacy.requested())
+            self.assertTrue(instance.existing(self.home, show=False))
+
+    def test_unresponsive_panel_timeout_prevents_cleanup(self):
+        with instance.PanelEvent(self.home, create=True) as current:
+            with self.assertRaisesRegex(RuntimeError, '退出超时'):
+                with instance.shutdown(self.home, lambda: True, timeout=0):
+                    self.fail('panel is still running')
+            self.assertTrue(current.stop_requested())
+            self.assertTrue(instance.existing(self.home))
+            self.assertTrue(current.requested())
+
+    def test_unrelated_listener_prevents_cleanup_and_releases_guard(self):
+        with self.assertRaisesRegex(RuntimeError, '18468'):
+            with instance.shutdown(self.home, lambda: False, timeout=0):
+                self.fail('another listener owns the port')
+        self.assertFalse(instance.existing(self.home))
+        with instance.PanelEvent(self.home, create=True) as panel:
+            self.assertTrue(panel.owner)
+
+    def test_failed_cleanup_allows_retry(self):
+        with self.assertRaises(PermissionError):
+            with instance.shutdown(self.home, lambda: True):
+                raise PermissionError('simulated locked file')
+        with instance.shutdown(self.home, lambda: True):
+            self.assertTrue(instance.existing(self.home, show=False))
+        self.assertFalse(instance.existing(self.home))
+
+
 class Background(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()

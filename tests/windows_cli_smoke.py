@@ -92,6 +92,59 @@ class Channel:
             raise TimeoutError('fixture deadline')
 
 
+def workspaces(engine, bridge, home, launched):
+    """Synthetic WorkBuddy requests, genuine CLI, and two independent empty folders."""
+    from types import SimpleNamespace
+    import winorigin
+    work = home/'.workbuddy'
+    proof = work/'file-tree-manifests'
+    handler = SimpleNamespace(allowed=lambda:True, server=SimpleNamespace(key='x'*43))
+    def send(headers,body):
+        out = engine.Output(handler, False)
+        out.check = lambda: None
+        return bridge.dispatch(headers, body, out)
+    with contextlib.ExitStack() as stack:
+        for name,value in (('_WIN_ORIGIN',True),('REAL_HOME',home),('REAL_PROOF_ROOT',proof),
+                           ('_wb_peer_install',lambda handler:'workbuddy')):
+            stack.enter_context(patch.object(engine, name, value))
+        folders = [home/'Documents'/label for label in ('会议记录', 'Empty folder')]
+        if os.name != 'nt':
+            # The Windows CI job uses the real Windows path and ACL checks.
+            paths = {str(folder):folder for folder in folders}
+            stack.enter_context(patch.object(winorigin,'windows_path',lambda s:s if s in paths else None))
+            stack.enter_context(patch.object(engine,'_real_root',lambda s,b:paths.get(s)))
+        before = len(launched)
+        session_ids = set()
+        for folder, text, expected in zip(folders, (FIRST,SECOND), (ANSWER1,ANSWER2)):
+            folder.mkdir(parents=True,mode=0o700)
+            sid, rid = str(uuid4()), uuid4().hex
+            (work/'workspace/sessions'/sid).mkdir(parents=True,mode=0o700)
+            log = work/'projects'/folder.name/(sid+'.jsonl')
+            log.parent.mkdir(parents=True,mode=0o700)
+            record = dict(type='message',role='user',cwd=str(folder),sessionId=sid,
+                          providerData=dict(startsNewUserRequest=True,conversationRequestId=rid))
+            log.write_bytes(json.dumps(record).encode()+b'\n')
+            headers = {'x-conversation-id':sid,'x-conversation-request-id':rid}
+            body = dict(model=engine.LABEL,tools=[dict(function=dict(name='AskUserQuestion'))],
+                        messages=[dict(role='system',content=f'<env>\nWorking directory: {folder}\n</env>'),
+                                  dict(role='user',content=text)])
+            result,card = send(headers,body)
+            assert card and len(launched)==before, result
+            question, = json.loads(card['function']['arguments'])['questions']
+            assert question['header']=='项目授权' and str(folder) in question['question']
+            option, = [o['label'] for o in question['options'] if o['label'].startswith('只读·')]
+            body['messages'].extend([dict(role='assistant',tool_calls=[card]),
+                dict(role='tool',tool_call_id=card['id'],content=' · '+question['question']+' → '+option)])
+            result,card = send(headers,body)
+            assert not card and expected in result, result
+            assert launched[before:]==[folder], launched[before:]
+            assert bridge.states[sid].session
+            session_ids.add(bridge.states[sid].session)
+            before = len(launched)
+        assert len(session_ids)==2
+        print('OK: separate WorkBuddy tasks, approval before CLI spawn, exact working directories and separate sessions')
+
+
 def exercise(root, exe, url, requests):
     expected = os.environ.get('WB_EXPECTED_CLI')
     home = root/'home'
@@ -129,7 +182,7 @@ def exercise(root, exe, url, requests):
         print('CLI',version,flush=True)
         if expected:
             assert version.split()[0] == expected, version
-        calls = []
+        calls, launched = [], []
         def checked(args, **options):
             child = options['env']
             assert args[:len(winproc.claude_command(exe))] == winproc.claude_command(exe)
@@ -144,9 +197,10 @@ def exercise(root, exe, url, requests):
             assert '--strict-mcp-config' in args
             assert args[args.index('--setting-sources')+1] == 'user'
             calls.append('--resume' in args)
+            launched.append(Path(options['cwd']))
             return real_spawn(args, **options)
-        sessions = root/'bridge'
-        sessions.mkdir(mode=0o700)
+        sessions = root/'bridge/state'
+        sessions.mkdir(mode=0o700,parents=True)
         bridge = engine.One(sessions, exe, port=None, model='Claude Code')
         def talk(i, text):
             channel = Channel()
@@ -183,6 +237,10 @@ def exercise(root, exe, url, requests):
                 assert transcript.is_file() and ANSWER2 in transcript.read_text(encoding='utf-8')
                 assert '已在该会话中' in talk(5, '/resume '+sid)
                 print('OK: real CLI, loopback stub, settings, streaming, resume with prior turns, status and /context')
+                first_request = len(requests)
+                workspaces(engine, bridge, home, launched)
+                assert any(a==ANSWER2 and not prior for m,a,streamed,prior,key in requests[first_request:])
+                assert settings.read_bytes() == original
             finally:
                 print('Loopback requests:',len(requests),flush=True)
                 bridge.close()

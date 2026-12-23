@@ -84,6 +84,6 @@ class ExistingCLI(unittest.TestCase):
                 patch.object(bridge,'bind',side_effect=bind_local),patch.object(bridge,'probe'):
             self.assertTrue(bridge.offline(self.home).endswith('-WIN'))
             reports=[]
-            bridge.serve(self.home,bridge.CLI,None,threading.Event(),
+            bridge.serve(self.home,bridge.CLI,threading.Event(),
                          lambda kind,msg:reports.append(kind),diagnostic=True)
             self.assertIn('tested',reports)

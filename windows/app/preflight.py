@@ -78,8 +78,8 @@ def check(home):
         if media.analyze(buf.getvalue()).get('shape')!='圆形':raise RuntimeError('几何图形自检未通过。')
     def live():
         if not bridge.port_free():raise RuntimeError('请先点面板中的停止按钮再运行完整诊断，18468 已在使用。')
-        bridge.serve(home,bridge.CLI,None,threading.Event(),lambda k,t:info(t),diagnostic=True)
-    info('WB-LIVE-45-WIN  /  Windows '+platform.version()+'  /  '+platform.machine()+'  /  Python '+platform.python_version())
+        bridge.serve(home,bridge.CLI,threading.Event(),lambda k,t:info(t),diagnostic=True)
+    info('WB-LIVE-46-WIN  /  Windows '+platform.version()+'  /  '+platform.machine()+'  /  Python '+platform.python_version())
     info('本次自检不发送对话。正式聊天沿用本机 Claude Code 的服务提供方，可能联网并产生费用。')
     for name in ('git','bash','claude'):attempt(name,lambda n=name:version(n))
     attempt('Windows 当前用户进程',process)

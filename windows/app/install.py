@@ -3,10 +3,11 @@ import ctypes, hashlib, json, os, re, secrets, shutil, struct, subprocess, sys, 
 from pathlib import Path
 from types import ModuleType
 BUNDLE=Path(__file__).resolve().parent.parent
-MODULES=('engine','host','winfs','winproc','winorigin','winpath','media','panel','bridge','install','preflight','instance','tray')
-ACTIONS=('01-Setup','02-Start','03-Check','04-Rollback','05-Background')
+MODULES=('engine','host','winfs','winproc','winorigin','winpath','media','panel','bridge','install','preflight','instance','tray','uninstall')
+ACTIONS=('01-Setup','02-Start','03-Check','04-Rollback','05-Background','06-Uninstall')
 FILES={'app/'+name+'.py' for name in MODULES}|{name+'.cmd' for name in ACTIONS}|{'先读我.txt'}
-OLD_FILES=FILES-{'app/instance.py','app/tray.py','05-Background.cmd'}
+V45_FILES=FILES-{'app/uninstall.py','06-Uninstall.cmd'}
+OLD_FILES=V45_FILES-{'app/instance.py','app/tray.py','05-Background.cmd'}
 def digest(data):
     return hashlib.sha256(data).hexdigest()
 def review(path,expected=None):
@@ -14,7 +15,7 @@ def review(path,expected=None):
     code=digest(manifest)[:16]
     if expected is not None and code!=expected:raise ValueError('版本清单已变化，请重新安装。')
     rows=json.loads(manifest)
-    allowed=(FILES,OLD_FILES) if expected and path.name==expected else (FILES,)
+    allowed=(FILES,V45_FILES,OLD_FILES) if expected and path.name==expected else (FILES,)
     if not isinstance(rows,dict) or set(rows) not in allowed:raise ValueError('文件清单不完整。请重新解压整个安装包。')
     for name,h in rows.items():
         f=path/name
@@ -92,7 +93,7 @@ def probe_storage(fs,home):
 
 def prepare(mode,home):
     if mode in ('setup','check') and BUNDLE!=home:
-        print('WorkBuddy × Claude Code  |  Windows 试用版 45\n正在校验安装包…',flush=True)
+        print('WorkBuddy × Claude Code  |  Windows 试用版 46\n正在校验安装包…',flush=True)
         code=review(BUNDLE)
         print('安装包校验通过。正在检查安装目录和文件权限…',flush=True)
         fs=verified_module(BUNDLE,code)
@@ -137,8 +138,13 @@ def activate(home,release):
     prev=config.get('active',code)
     if prev==code:prev=config.get('previous',code)
     mkdir(home/'app')
-    for name in ['app/install.py',*(s+'.cmd' for s in ACTIONS),'先读我.txt']:
-        if name=='05-Background.cmd' and name not in json.loads((release/'manifest.json').read_bytes()):continue
+    files=json.loads((release/'manifest.json').read_bytes())
+    entries=['app/install.py',*(s+'.cmd' for s in ACTIONS),'先读我.txt']
+    # Retain the independent uninstaller even when rolling back the launcher.
+    if '06-Uninstall.cmd' in files:
+        entries+=['app/uninstall.py','app/instance.py','app/winfs.py','manifest.json']
+    for name in entries:
+        if name!='manifest.json' and name not in files:continue
         dst=home/name
         if dst.resolve()!=dst:raise ValueError('入口目录不允许链接。')
         if not dst.exists() or dst.read_bytes()!=(release/name).read_bytes():
@@ -146,6 +152,11 @@ def activate(home,release):
     # Keep opaque legacy fields for rollback. Fresh installs only record release IDs.
     config.update(active=code,previous=prev)
     write(home/'active.json',json.dumps(config).encode())
+    receipt=home/'.wb-retained.json'
+    if receipt.is_file() and not receipt.is_symlink() and receipt.stat().st_size<1024:
+        info=home.stat()
+        if receipt.read_bytes()==json.dumps({'owner':'WBClaude','v':1,'folder':[info.st_dev,info.st_ino]}).encode():
+            receipt.unlink()
 def selected(home,data,previous=False):
     code=data['previous' if previous else 'active']
     if not re.fullmatch('[0-9a-f]{16}',code):raise ValueError('无效版本目录。')
@@ -293,7 +304,7 @@ def execute(child=None,hidden=False):
         if mode in ('setup','rollback'):
             raise RuntimeError('请在已打开的面板点击「退出」，再重新运行。')
         return
-    os.chdir(home)
+    os.chdir(Path(os.environ['SystemRoot'])/'System32' if child else home)
     sys.path.insert(0,str(release/'app'))
     import bridge,winfs
     load_cli_path(home,winfs)

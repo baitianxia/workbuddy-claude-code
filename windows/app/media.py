@@ -47,9 +47,13 @@ def unpack(folder,target):
                 if (len(parts)<2 or any(not part or part in ('.','..') or ':' in part or chr(92) in part for part in parts)
                         or (parts[0] not in ('PIL','pypdf') and not parts[0].endswith('.dist-info'))):
                     raise ValueError('离线组件内容异常。')
-                out=target.joinpath(*parts)
-                out.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
-                with out.open('xb') as f:f.write(archive.read(item))
+                parent=target
+                for part in parts[:-1]:
+                    parent=parent/part
+                    parent.mkdir(mode=0o700,exist_ok=True)
+                flags=os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os,'O_BINARY',0)
+                with os.fdopen(os.open(parent/parts[-1],flags,0o600),'wb') as f:
+                    f.write(archive.read(item))
 
 def verify(directory):
     test="""import sys, io

@@ -78,6 +78,18 @@ def panel_smoke(local):
             return False
         return True
 
+    def remove(folder, choice):
+        # Supply both explicit answers only in this throwaway local account.
+        # Running the installed .cmd first also checks Windows self-removal.
+        launcher = folder / '06-Uninstall.cmd'
+        cmd = Path(os.environ['SystemRoot']) / 'System32/cmd.exe'
+        result = subprocess.run([str(cmd), '/d', '/c', str(launcher)],
+                                cwd=local, input=(choice+'\r\ny\r\n\r\n').encode(),
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=65)
+        print(result.stdout.decode('utf-8', 'replace'), flush=True)
+        if result.returncode:
+            raise RuntimeError('Uninstall command failed in the disposable profile.')
+
     print('Testing hidden Windows panel and authenticated bridge on 18468', flush=True)
     proc = instance.launch(home, release, hidden=True)
     try:
@@ -97,6 +109,15 @@ def panel_smoke(local):
         bridge.probe(key)
         if proc.poll() is not None or visible_panel():
             raise RuntimeError('Panel did not stay alive and hidden after WM_CLOSE.')
+        if (local.parents[1]/'WB-Claude-Demo').exists():
+            raise RuntimeError('The panel should not create a demo workspace.')
+        remove(home, '1')
+        if proc.wait(timeout=8) != 0:
+            raise RuntimeError('The background process did not exit gracefully.')
+        if (home/'app').exists() or (home/'releases').exists() or (home/'06-Uninstall.cmd').exists():
+            raise RuntimeError('Installed program or uninstaller left behind.')
+        if not (home/'cli-data/state').is_dir() or bridge.key(home) != key:
+            raise RuntimeError('Ordinary removal did not preserve state and the original key.')
     finally:
         if proc.poll() is None:
             proc.terminate()
@@ -104,6 +125,10 @@ def panel_smoke(local):
         wait_for('panel event release', lambda: not instance.existing(home, show=False), stopped=True)
         wait_for('port 18468 release', bridge.port_free, stopped=True)
     print('Windows background, restore, WM_CLOSE, bridge and cleanup passed', flush=True)
+    remove(install.BUNDLE, '2')
+    if home.exists():
+        raise RuntimeError('Full removal left files: '+str([p.name for p in home.iterdir()]))
+    print('Windows installed uninstall, graceful shutdown, retained data and full cleanup passed', flush=True)
 
 
 def main():

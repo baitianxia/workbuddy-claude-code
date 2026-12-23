@@ -1,7 +1,6 @@
 """One fixed loopback listener, local state and per-user credentials."""
 import contextlib, ctypes, http.client, json, os, re, secrets, socket, tempfile, threading, time
 from pathlib import Path
-from types import SimpleNamespace
 import host, winfs, winproc
 from install import mkdir, write
 CLI=winproc.CLI
@@ -39,28 +38,6 @@ def key(home):
     k=protect(winfs.read(path,8192,private=True),True).decode('ascii')
     if not re.fullmatch('[a-zA-Z0-9_-]{43}',k):raise RuntimeError('本地密钥不完整。')
     return k
-def sample(home):
-    p=Path.home()/'WB-Claude-Demo'
-    marker=p/'wb-trial.txt'
-    if not os.path.lexists(p):
-        p.mkdir(mode=0o700)
-        winfs.secure(p,directory=True)
-        with marker.open('x',encoding='utf-8') as f:f.write('项目试用码 WB-WIN-18468\n颜色 BLUE\n')
-    winfs.secure(p,directory=True)
-    if not marker.is_file():raise RuntimeError('试用目录已存在，未覆盖内容。请在面板选择其它独立目录。')
-    winfs.secure(marker)
-    return p
-def pin_path(home,value):
-    import winorigin
-    if not value:return None
-    # Only an explicit click or a trusted default may bind a single local project.
-    value=winorigin.windows_path(str(value))
-    if not value:raise ValueError('请选用 Windows 本机盘符下的完整目录。')
-    p=Path(value)
-    b=SimpleNamespace(temp=home/'data',pinned_project=p)
-    checked=winorigin.project_root(str(p),b,Path.home(),module().SKIP,(),host.ENGINE,winfs.secure)
-    if not checked:raise ValueError('请在当前用户目录下选择独立的本地项目，避开系统、共享、同步目录和链接。')
-    return checked
 def offline(home,model=CLI):
     if model!=CLI and model not in MODELS:raise ValueError('未知模型。')
     mod=module()
@@ -155,12 +132,11 @@ def warmup(port,model,stop):
     return not stop.is_set()
 
 
-def serve(home,model,pin,stop,notify,*,diagnostic=False):
+def serve(home,model,stop,notify,*,diagnostic=False):
     if model!=CLI and model not in MODELS:raise ValueError('未知的运行方式。')
     m=module()
     if model!=CLI:m.local_weights(model)
     k=key(home)
-    pin=pin_path(home,pin)
     claude=winproc.binary('claude')
     for i in range(12):
         try:sock=bind();break
@@ -182,7 +158,7 @@ def serve(home,model,pin,stop,notify,*,diagnostic=False):
             project=m._setup_live(data)
             sock.listen(32)
             while not stop.is_set():
-                mgr=host.Manager(host.ENGINE,data,project,claude,port,model,pin=pin)
+                mgr=host.Manager(host.ENGINE,data,project,claude,port,model)
                 try:
                     listener=host.Listener(sock,mgr,k)
                     errors=[]

@@ -7,6 +7,7 @@ on:
       - 'packages/*Windows*'
       - 'packages/SHA256SUMS'
       - 'tests/test_windows*.py'
+      - 'tests/windows_ci.py'
       - '.github/workflows/windows-install.yml'
   workflow_dispatch:
 permissions:
@@ -50,11 +51,9 @@ jobs:
               RedirectStandardOutput = Join-Path $env:RUNNER_TEMP 'wb.out'
               RedirectStandardError = Join-Path $env:RUNNER_TEMP 'wb.err'
             }
-            foreach ($command in @('windows\app\install.py check', '-m unittest discover -s tests -p test_windows*.py -v')) {
-              $process = Start-Process @params -ArgumentList "-I -B -X utf8 $command"
-              Get-Content $params.RedirectStandardOutput, $params.RedirectStandardError -Encoding utf8
-              if ($process.ExitCode -ne 0) { throw "Failed with exit code $($process.ExitCode)" }
-            }
+            $process = Start-Process @params -ArgumentList '-I -B -X utf8 tests/windows_ci.py'
+            Get-Content $params.RedirectStandardOutput, $params.RedirectStandardError -Encoding utf8
+            if ($process.ExitCode -ne 0) { throw "Failed with exit code $($process.ExitCode)" }
           } finally {
             Remove-LocalUser -SID $user.SID
             $secret.Dispose()

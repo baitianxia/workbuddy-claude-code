@@ -173,32 +173,36 @@ def _image_for_same_user(pid):
 _VERIFY = r"""
 $ErrorActionPreference='Stop'
 $p=$env:WB_ORIGIN_IMAGE
+Import-Module -Name ($PSHOME + '\Modules\Microsoft.PowerShell.Security\Microsoft.PowerShell.Security.psd1') -ErrorAction Stop
 $s=Microsoft.PowerShell.Security\Get-AuthenticodeSignature -LiteralPath $p
-if ($s.Status -ne 'Valid' -or $null -eq $s.SignerCertificate) { exit 10 }
+if ($null -eq $s -or $s.Status -ne 'Valid' -or $null -eq $s.SignerCertificate) { exit 10 }
 $n=$s.SignerCertificate.GetNameInfo([System.Security.Cryptography.X509Certificates.X509NameType]::SimpleName,$false)
-if ($n -ne 'Tencent Technology (Shenzhen) Company Limited') { exit 11 }
+if ($n -notin @('Tencent Technology (Shenzhen) Company Limited','Tencent Technology(Shenzhen) Company Limited')) { exit 11 }
 if ([System.Diagnostics.FileVersionInfo]::GetVersionInfo($p).ProductName -ne 'WorkBuddy') { exit 12 }
 exit 0
 """
 _last_signed = None
+_VERSION = re.compile(r'(?:0|[1-9][0-9]{0,4})(?:\.(?:0|[1-9][0-9]{0,4})){2}(?:\.(?:0|[1-9][0-9]{0,9}))?')
 
 
-def _signed(path):
-    global _last_signed
-    if path.name.casefold() != 'workbuddy.exe' or path.resolve(strict=True) != path:
-        return False
-    def stamp():
-        st = path.lstat()
-        if not path.is_file() or getattr(st, 'st_file_attributes', 0) & 0x0400:
-            raise OSError('程序路径异常')
-        return (path, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
-    before = stamp()
-    last = _last_signed
-    if last and last[0] == before and time.monotonic() < last[1]:
-        return True
+def _image_layout(path):
+    # In a versioned installation the root executable is just a launcher.
+    # Always verify the actual process image, not the neighbouring launcher.
+    if not path.is_absolute() or '..' in path.parts:
+        return None
+    if path.name.casefold() == 'workbuddy.exe':
+        return 'legacy'
+    if (path.name.casefold() == 'workbuddy-app.exe'
+            and path.parent.parent.name.casefold() == 'versions'
+            and _VERSION.fullmatch(path.parent.name)):
+        return 'versioned'
+    return None
+
+
+def _authenticode(path):
     folder = ctypes.create_unicode_buffer(32768)
     if not 0 < ctypes.WinDLL('kernel32').GetSystemDirectoryW(folder, len(folder)) < len(folder):
-        return False
+        raise OSError('无法定位 Windows 系统目录')
     system = Path(folder.value)
     shell = system / 'WindowsPowerShell' / 'v1.0'
     env = {k:os.environ[k] for k in ('TEMP','TMP','USERPROFILE','LOCALAPPDATA','APPDATA','ProgramFiles')
@@ -209,10 +213,43 @@ def _signed(path):
                              '-NonInteractive', '-Command', _VERIFY],
                             env=env, cwd=system, timeout=15, creationflags=subprocess.CREATE_NO_WINDOW,
                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    if result.returncode or stamp() != before:
-        return False
+    return result.returncode
+
+
+def _signature_status(path):
+    global _last_signed
+    if not _image_layout(path):
+        return 'image'
+    def stamp():
+        st = path.lstat()
+        if (not path.is_file() or getattr(st, 'st_file_attributes', 0) & 0x0400
+                or path.resolve(strict=True) != path):
+            raise OSError('程序路径异常')
+        return (path, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+    try:
+        before = stamp()
+    except _DIR_ERROR:
+        return 'path'
+    last = _last_signed
+    if last and last[0] == before and time.monotonic() < last[1]:
+        return 'workbuddy'
+    try:
+        code = _authenticode(path)
+    except (OSError, subprocess.SubprocessError, ctypes.ArgumentError):
+        return 'verifier'
+    if type(code) is not int or code != 0:
+        return {10:'signature', 11:'publisher', 12:'product'}.get(code, 'verifier')
+    try:
+        if stamp() != before:
+            return 'path'
+    except _DIR_ERROR:
+        return 'path'
     _last_signed = (before, time.monotonic() + 45)
-    return True
+    return 'workbuddy'
+
+
+def _signed(path):
+    return _signature_status(path) == 'workbuddy'
 
 
 def peer_install(h, target):
@@ -228,11 +265,14 @@ def peer_install(h, target):
         if not pid:
             return 'peer'
         with _image_for_same_user(pid) as path:
-            if not _signed(path):
-                return 'signature'
+            status = _signature_status(path)
+            if status != 'workbuddy':
+                return status
             if _owner(peer[1], target) != pid or h.connection.getpeername() != peer:
                 return 'socket'
         return 'workbuddy'
+    except PermissionError:
+        return 'account'
     except _DIR_ERROR + (subprocess.SubprocessError, struct.error, ctypes.ArgumentError):
         return 'unverified'
 
@@ -389,17 +429,43 @@ def project_root(meta, bridge, home, skip, markers, engine, secure):
         return None
 
 
+_REASONS = {
+    'session': ('WB01', '任务编号格式不受支持，请在主聊天框新建任务。'),
+    'request': ('WB02', '请求编号格式不受支持，请在主聊天框新建任务。'),
+    'key': ('WB03', '请从面板重新复制连接密钥到 API Key 栏。'),
+    'socket': ('WB04', '本机连接已改变，请重新发送。'),
+    'peer': ('WB05', '无法确定本机连接的进程。请检查本地代理。'),
+    'account': ('WB06', '无法核对进程用户。请用同一 Windows 账号以普通权限运行两端。'),
+    'image': ('WB07', '未识别发出请求的程序。请使用官方 WorkBuddy 并直连本机地址。'),
+    'path': ('WB08', '程序文件路径异常或文件刚被更新。请退出并重开 WorkBuddy。'),
+    'signature': ('WB09', 'Windows 未确认客户端数字签名有效。请检查系统时间和官方安装包。'),
+    'publisher': ('WB10', '客户端签名的发布者不符合要求。请核对官方安装包。'),
+    'product': ('WB11', '已签名程序的产品名与 WorkBuddy 不一致。'),
+    'verifier': ('WB12', 'Windows 签名检查未能运行或超时。请运行 03-Check.cmd。'),
+    'unverified': ('WB13', '未能读取客户端进程信息。请运行 03-Check.cmd。'),
+}
+
+
+def identity_hint(reason):
+    code, tip = _REASONS.get(reason, _REASONS['unverified'])
+    return '身份核验失败（'+code+'）。'+tip
+
+
 def desktop_request(sid, rid, requested, out, bridge, *, peer, root, manifests, secure, read):
     """Only a signed WorkBuddy request may receive controls. A project needs a separate proof."""
-    reject = (False, None, '身份核验失败。请使用官方 Windows WorkBuddy 主聊天框和本机配置的密钥。')
-    if not (isinstance(sid, str) and isinstance(rid, str) and _UID.fullmatch(sid) and _RID.fullmatch(rid)):
-        return reject
+    if not isinstance(sid, str) or not _UID.fullmatch(sid):
+        return False, None, identity_hint('session')
+    if not isinstance(rid, str) or not _RID.fullmatch(rid):
+        return False, None, identity_hint('request')
     try:
         handler = out.h
-        if not (len(handler.server.key) >= 24 and handler.allowed() and peer(handler) == 'workbuddy'):
-            return reject
+        if len(handler.server.key) < 24 or not handler.allowed():
+            return False, None, identity_hint('key')
+        status = peer(handler)
+        if status != 'workbuddy':
+            return False, None, identity_hint(status)
     except _DIR_ERROR:
-        return reject
+        return False, None, identity_hint('unverified')
     try:
         requested = windows_path(requested)
         if not requested:

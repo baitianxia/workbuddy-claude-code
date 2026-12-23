@@ -198,8 +198,25 @@ import uuid
 from urllib.parse import urlsplit
 
 PORT=18468
-LABEL='claude-code-cards'
+LABEL='claude-code'
 KEY='wb-local'
+
+def bridge_id(value):
+    # WorkBuddy's selector and wire format can differ. The endpoint ID
+    # is never a model argument for Claude Code.
+    if not isinstance(value,str) or len(value)>100:return None
+    name=value.strip().lower()
+    for prefix in ('custom-local:', 'custom:'):
+        if name.startswith(prefix):
+            name=name[len(prefix):]
+            break
+    return name if name==LABEL else None
+
+def model_hint():
+    return ('模型不匹配。请在 WorkBuddy 的自定义 API 中将模型 ID（模型名）填为 `'+LABEL+
+            '`，保存后新建任务，选中它并发送「桥接状态」。只改显示名不会生效。'
+            '如果条目无法选择，请彻底退出 WorkBuddy，重新打开后再选。无需改动 Claude Code。')
+
 def note(*args):
     print(time.strftime('%H:%M:%S'), *args, flush=True)
 
@@ -461,6 +478,8 @@ def _windows_request(sid,rid,wanted,out,b):
     # Scope evidence to this handler, task and request. Never store it in the ledger.
     out.win_origin=(sid,rid,ok,meta)
     out.win_notice=hint
+    signal_request=getattr(out.h,'signal_request',None)
+    if signal_request:signal_request('verified' if ok else 'unverified')
     _live_log(b,'desktop_origin',client='workbuddy' if ok else 'unverified',
               source='workbuddy',match=bool(meta))
     return ok,meta,hint
@@ -517,7 +536,7 @@ def _real_desktop(sid,rid,meta,out,b):
         _live_log(b,'desktop_origin',client=client,reason=type(error).__name__)
         return False
 
-VERSION='WB-LIVE-46-WIN'
+VERSION='WB-LIVE-47-WIN'
 def digest(s):return hashlib.sha256(s.encode()).hexdigest()
 
 def live_tree(project):
@@ -4685,6 +4704,7 @@ def _diagnostic(turn,cmd):
     inventory=st.inventory
     lines=['**WorkBuddy · '+VERSION+'**', '模型　'+_model41(st,turn.bridge)+'　权限　'+st.mode+(' · 计划模式' if st.planning else ''),
            '原生会话　'+(st.session[:8]+'…' if st.session else '尚未启动')]
+    if _WIN_ORIGIN and turn.desktop_proof:lines.append('WorkBuddy 客户端身份核验通过。')
     if _real_active(st):lines.append('项目　'+str(_scope(st,turn.bridge)))
     elif getattr(turn,'win_notice',''):lines.append('当前仅对话。'+turn.win_notice)
     elif _WIN_ORIGIN and st.meta and turn.desktop_proof:
@@ -5186,7 +5206,7 @@ class One:
         return True
 
     def dispatch(self,headers,body,out=None):
-        if not isinstance(body,dict) or body.get('model')!=LABEL:raise Blocked('模型不匹配')
+        if not isinstance(body,dict) or not bridge_id(body.get('model')):raise Blocked(model_hint())
         raw=body.get('messages')
         if not isinstance(raw,list) or not raw or not all(isinstance(x,dict) for x in raw):raise Blocked('无有效消息')
         h={k.lower():v for k,v in headers.items()}
@@ -5431,6 +5451,11 @@ class API(BaseHTTPRequestHandler):
         if not self.allowed():return self.output(403,{})
         if self.path!='/v1/models':return self.output(404,{})
         self.output(200,dict(object='list',data=[dict(id=LABEL,object='model',owned_by='local')]))
+
+    def signal_request(self,kind):
+        notify=getattr(self.server,'on_request',None)
+        if notify:notify(kind)
+
     def do_POST(self):
         out=None
         try:
@@ -5439,7 +5464,9 @@ class API(BaseHTTPRequestHandler):
             if self.path=='/v1/chat/completions/control':
                 return self.control()
 
-            if self.path!='/v1/chat/completions':return self.output(404,{})
+            if self.path!='/v1/chat/completions':
+                self.signal_request('path')
+                return self.output(404,{})
             if self.headers.get_content_type()!='application/json' or len(self.headers.get_all('Content-Length',[]))!=1:
                 return self.output(400,{})
             n=int(self.headers['Content-Length'])
@@ -5447,6 +5474,16 @@ class API(BaseHTTPRequestHandler):
             body=json.loads(self.rfile.read(n))
             if not isinstance(body,dict):return self.output(400,{})
 
+            # A connection check has no conversation ID. Reject a bad model
+            # there so the client cannot mistake an HTTP 200 for success.
+            main='X-Conversation-ID' in self.headers and self.headers.get('X-Agent-Type','main').lower()=='main'
+            name=bridge_id(body.get('model'))
+            if not name:
+                self.signal_request('mismatch' if main else 'probe_mismatch')
+                if not main:
+                    return self.output(400,{'error':{'message':model_hint(),'type':'invalid_request_error','param':'model'}})
+            else:
+                self.signal_request('chat' if main else 'probe')
             out=Output(self,body.get('stream') is True)
             out.start()
             try:answer,question=self.server.one.dispatch(self.headers,body,out)

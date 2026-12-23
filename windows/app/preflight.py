@@ -7,7 +7,12 @@ def workbuddy():
     root=Path(os.environ['LOCALAPPDATA'])
     dirs=[root/'Programs',root,Path(os.environ.get('ProgramFiles','C:\\Program Files'))]
     for d in dirs:
-        exe=d/'WorkBuddy'/'WorkBuddy.exe'
+        app=d/'WorkBuddy'
+        images=[p for p in (app/'versions').glob('*/WorkBuddy-app.exe')
+                if winorigin._image_layout(p)=='versioned' and p.is_file()]
+        if images:
+            return max(images,key=lambda p:tuple(map(int,p.parent.name.split('.'))))
+        exe=app/'WorkBuddy.exe'
         if exe.is_file():return exe
     return None
 def version(exe):
@@ -52,7 +57,9 @@ def check(home):
     def identity():
         path=workbuddy()
         if not path:raise RuntimeError('未找到默认安装路径。自定义路径请在 WorkBuddy 主聊天框发送「桥接状态」核实。')
-        if not winorigin._signed(path.resolve(strict=True)):raise RuntimeError('未核实发行签名。项目功能将保持关闭。请使用官网版本。')
+        status=winorigin._signature_status(path)
+        if status!='workbuddy':raise RuntimeError(winorigin.identity_hint(status))
+        return path.name+' 安装文件已验证。主聊天请求的进程会另行核验。'
     def secret():
         if bridge.key(home)!=bridge.key(home):raise RuntimeError('密钥读回不一致。')
     def session():
@@ -79,7 +86,7 @@ def check(home):
     def live():
         if not bridge.port_free():raise RuntimeError('请先点面板中的停止按钮再运行完整诊断，18468 已在使用。')
         bridge.serve(home,bridge.CLI,threading.Event(),lambda k,t:info(t),diagnostic=True)
-    info('WB-LIVE-46-WIN  /  Windows '+platform.version()+'  /  '+platform.machine()+'  /  Python '+platform.python_version())
+    info('WB-LIVE-47-WIN  /  Windows '+platform.version()+'  /  '+platform.machine()+'  /  Python '+platform.python_version())
     info('本次自检不发送对话。正式聊天沿用本机 Claude Code 的服务提供方，可能联网并产生费用。')
     for name in ('git','bash','claude'):attempt(name,lambda n=name:version(n))
     attempt('Windows 当前用户进程',process)

@@ -19,7 +19,7 @@ def _run(home,hidden,event):
         except (OSError,AttributeError):pass
     root=tk.Tk()
     if hidden:root.withdraw()
-    root.title('WorkBuddy  ×  Claude Code    |    Windows 试用版 46')
+    root.title('WorkBuddy  ×  Claude Code    |    Windows 试用版 47')
     root.configure(bg='#f4f6f8')
     root.option_add('*Font',('Microsoft YaHei UI',10))
     styles=ttk.Style()
@@ -40,6 +40,8 @@ def _run(home,hidden,event):
     label(work,'Claude Code 连接服务',size=16,bold=True).grid(row=0,column=0,sticky='w')
     status=label(work,'正在检查…',color='#00735d',bold=True,wraplength=590)
     status.grid(row=1,column=0,sticky='ew',pady=(3,12))
+    received=label(work,'',color='#485973',size=9,wraplength=550)
+    received.grid(row=7,column=0,sticky='ew',pady=(5,0))
     config=tk.Frame(work,bg='white',padx=14,pady=12)
     config.grid(row=2,column=0,sticky='ew')
     message=tk.StringVar(value='只把连接密钥填进 WorkBuddy 的 API Key 字段，请勿发到聊天里。')
@@ -59,6 +61,7 @@ def _run(home,hidden,event):
         if closing or current is not None:return
         stop.clear()
         enable(True)
+        received.config(text='' if diag else '等待主聊天请求。可在 WorkBuddy 发送「桥接状态」。')
         status.config(text='正在准备…',fg='#485973')
         def job():
             try:
@@ -88,7 +91,7 @@ def _run(home,hidden,event):
     link.grid(row=4,column=0,sticky='ew')
     link.columnconfigure(1,weight=1)
     label(link,'WorkBuddy  ·  自定义模型',size=11,bold=True).grid(row=0,column=0,columnspan=3,sticky='w')
-    label(link,'选择 OpenAI 兼容协议，打开工具调用。填完整地址时开启「自定义协议」。',color='#546678',size=9).grid(row=1,column=0,columnspan=3,sticky='w',pady=(3,9))
+    label(link,'选择 OpenAI 兼容协议，打开工具调用。填完整地址时开启「自定义协议」。\n模型 ID 是桥接名称。若只有「模型名」，请在该栏填写下方 ID。',color='#546678',size=9).grid(row=1,column=0,columnspan=3,sticky='w',pady=(3,9))
     def copy(title,get):
         try:
             data=get()
@@ -126,9 +129,13 @@ def _run(home,hidden,event):
         if event.requested():show()
         while not events.empty():
             k,text=events.get_nowait()
+            if k=='request':
+                if current is not None:received.config(text=text)
+                continue
             status.config(text=text,fg='#b12e1b' if k=='error' else '#00735d')
             if k=='error':show()
             if k in ('error','done'):
+                received.config(text='')
                 current=None
                 if closing:root.destroy();return
                 enable(False)

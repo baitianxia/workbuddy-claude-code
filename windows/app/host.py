@@ -7,7 +7,7 @@ from pathlib import Path
 
 HOST='127.0.0.1'
 PORT=18468
-LABEL='claude-code-cards'
+LABEL='claude-code'
 ENGINE=Path(__file__).resolve().with_name('engine.py')
 QUIET=.85
 
@@ -160,12 +160,13 @@ class Manager:
 
 class Listener(http.server.ThreadingHTTPServer):
     daemon_threads=True
-    def __init__(self,listener,mgr,key):
+    def __init__(self,listener,mgr,key,on_request=None):
         super().__init__((HOST,PORT),http.server.BaseHTTPRequestHandler,bind_and_activate=False)
         self.socket.close()
         self.socket=listener
         self.manager=mgr
         self.key=key
+        self.on_request=on_request
         self.timeout=.40
     def get_request(self):
         sock,addr=self.socket.accept()
@@ -174,7 +175,7 @@ class Listener(http.server.ThreadingHTTPServer):
     def finish_request(self,request,address):
         with self.manager.serving() as (mod,one):
             # Each request sees one consistent pair of handler and engine.
-            view=types.SimpleNamespace(one=one,key=self.key,server_address=(HOST,PORT))
+            view=types.SimpleNamespace(one=one,key=self.key,server_address=(HOST,PORT),on_request=self.on_request)
             mod.API(request,address,view)
     def handle_error(self,request,address):
         log('本机请求已中断。')

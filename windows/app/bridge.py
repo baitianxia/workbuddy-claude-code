@@ -8,6 +8,15 @@ MODELS=winproc.SUPPORTED
 BASE='http://127.0.0.1:18468/v1'
 URL=BASE+'/chat/completions'
 LABEL=host.LABEL
+_REQUEST_NOTES={
+    'path':'请求路径不匹配，请核对 OpenAI 兼容接口地址。',
+    'mismatch':'收到聊天请求，模型 ID 不匹配。请填 '+LABEL+'。',
+    'probe_mismatch':'连接测试的模型 ID 不匹配。请填 '+LABEL+'。',
+    'probe':'收到连接测试或辅助请求。请在主聊天框发送「桥接状态」。',
+    'chat':'已收到主聊天请求，正在核验客户端。',
+    'verified':'已收到主聊天请求，WorkBuddy 身份核验通过。',
+    'unverified':'已收到主聊天请求，身份核验未通过。请在聊天中查看「桥接状态」。',
+}
 def module():
     return host.engine(host.ENGINE,*host.source(host.ENGINE))
 def protect(data,decode=False):
@@ -160,7 +169,10 @@ def serve(home,model,stop,notify,*,diagnostic=False):
             while not stop.is_set():
                 mgr=host.Manager(host.ENGINE,data,project,claude,port,model)
                 try:
-                    listener=host.Listener(sock,mgr,k)
+                    def on_request(kind):
+                        if not stop.is_set() and kind in _REQUEST_NOTES:
+                            notify('request',time.strftime('%H:%M:%S')+'  '+_REQUEST_NOTES[kind])
+                    listener=host.Listener(sock,mgr,k,on_request=on_request)
                     errors=[]
                     def test():
                         try:probe(k)

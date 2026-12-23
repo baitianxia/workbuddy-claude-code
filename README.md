@@ -6,7 +6,7 @@
 
 | 系统 | 安装包 | 说明 |
 | --- | --- | --- |
-| Windows 10 / 11 x64 | [Windows 46 试用包](packages/WorkBuddy-ClaudeCode-Windows-x64-46.zip) | [安装、诊断与卸载](windows/先读我.txt) |
+| Windows 10 / 11 x64 | [Windows 47 试用包](packages/WorkBuddy-ClaudeCode-Windows-x64-47.zip) | [安装、诊断与卸载](windows/先读我.txt) |
 | macOS | [macOS 41 试用包](packages/WorkBuddy-18468-终端测试版.zip) | [使用说明](macos/使用说明.md) |
 
 点击上方对应的 ZIP，再选择 **Download raw file**。安装包不含模型权重、登录凭据或会话记录。[SHA256SUMS](packages/SHA256SUMS) 可用于核对下载文件。
@@ -16,7 +16,7 @@
 1. 完整解压，用普通用户双击 `01-Setup.cmd`。安装器检查 Git for Windows 和 Claude Code，支持原生、WinGet 和 npm 全局安装。未自动识别时可选 1 指定已有的 `claude.exe`。
 2. 首次配置时打开中文面板。看到「就绪」后，在 WorkBuddy 的模型设置里添加自定义模型，打开工具调用。
 3. 从面板复制以下连接参数。密钥只粘贴到 API Key 栏。
-4. 在 WorkBuddy 新建任务，选中 `claude-code-cards`。普通聊天可直接开始。要处理文件，在输入框左下角点「选择分组」→「选择本地文件夹」。
+4. 在 WorkBuddy 新建任务，选中 `claude-code`。普通聊天可直接开始。要处理文件，在输入框左下角点「选择分组」→「选择本地文件夹」。
 5. 发送「桥接状态」核对目录。发送「连接项目」，在授权卡上确认路径并选择「只读」或「逐次审批」。也可以在首次提问时按提示授权。
 
 | 设置 | 填写内容 |
@@ -24,10 +24,16 @@
 | 协议 | OpenAI 兼容 Chat Completions |
 | 接口地址 | `http://127.0.0.1:18468/v1/chat/completions` |
 | 仅要求 Base URL 时 | `http://127.0.0.1:18468/v1` |
-| 模型 ID | `claude-code-cards` |
+| 模型 ID | `claude-code` |
 | Windows API Key | 控制面板的「连接密钥」 |
 
-`claude-code-cards` 是 WorkBuddy 连接本机桥接的 ID。实际模型由 Claude Code 按当前用户设置决定。聊天、已授权的内容和工具结果可能发送到配置的服务商并产生费用。若依赖临时的终端环境变量，请从同一窗口启动桥接。
+`claude-code` 是 WorkBuddy 连接本机桥接的 ID。实际模型由 Claude Code 按当前用户设置决定。聊天、已授权的内容和工具结果可能发送到配置的服务商并产生费用。若依赖临时的终端环境变量，请从同一窗口启动桥接。
+
+**从旧版升级时需要更新模型 ID。** 在 WorkBuddy 的自定义 API 中将模型 ID 填为 `claude-code`（小写，中间一个英文连字符）。如果只有「模型名」，在该栏填写。显示名称可用同一值。地址和现有连接密钥保持不变。保存后新建任务并重新选中它。
+
+如果 WorkBuddy 显示「当前模型不可用」和 `INVALID_PARAMS`，从托盘退出 WorkBuddy，再打开并在新任务中选中自定义模型。发送「桥接状态」时，面板底部会显示最近收到的请求时间。看到 `WB-LIVE-47-WIN` 表示请求已到达桥接。第一次对话前显示「原生会话 尚未启动」是正常的。
+
+Windows 同时支持传统安装和 `versions/<版本>/WorkBuddy-app.exe`。核验本次请求的进程、账号、数字签名和产品名后才会核对项目目录。若身份核验失败，按聊天中的提示排查，反馈时仅需提供 WB 错误编号。
 
 升级时请先从旧面板点击「退出」（44 及更早版本直接关闭窗口），无需先卸载。将新包完整解压到新目录，用原账号运行 `01-Setup.cmd`。已有本地测试版用户请新建 WorkBuddy 任务。新版隔离旧的本地测试数据。2.1.77 兼容模式按工作目录保存会话，保留工具审批和项目授权，关闭用户 hooks，不加载额外扩展或子代理。其他版本仍要求支持安全模式和权限握手。
 

@@ -217,7 +217,7 @@ import uuid
 from urllib.parse import urlsplit
 
 PORT=18468
-LABEL='claude-code-cards'
+LABEL='claude-code'
 KEY='wb-local'
 def note(*args):
     print(time.strftime('%H:%M:%S'), *args, flush=True)
@@ -5317,7 +5317,9 @@ class One:
         return True
 
     def dispatch(self,headers,body,out=None):
-        if not isinstance(body,dict) or body.get('model')!=LABEL:raise Blocked('模型不匹配')
+        if not isinstance(body,dict) or body.get('model')!=LABEL:
+            raise Blocked('模型不匹配。请在 WorkBuddy 自定义 API 中把模型 ID（模型名）填为 `'+LABEL+
+                          '`，保存后新建任务，选中它并发送「桥接状态」。只改显示名不会生效。')
         raw=body.get('messages')
         if not isinstance(raw,list) or not raw or not all(isinstance(x,dict) for x in raw):raise Blocked('无有效消息')
         h={k.lower():v for k,v in headers.items()}

@@ -6,7 +6,7 @@ from pathlib import Path
 
 HOST='127.0.0.1'
 PORT=18468
-LABEL='claude-code-cards'
+LABEL='claude-code'
 ENGINE=Path(__file__).resolve().with_name('workbuddy-live.command')
 QUIET=.85
 

@@ -90,7 +90,7 @@ class Timeline(unittest.TestCase):
         current=self.state().session
         self.assertNotEqual(sid,current)
         self.assertEqual(self.state().origin,self.f.repo)
-        self.assertEqual(self.state().mode,'逐次审批')
+        self.assertEqual(self.state().mode,'跟随 Claude Code')
         self.assertEqual(self.transcript(sid).read_bytes(),source)
         fresh=self.ids(current)
         kept=history[:history.index(boundary)+1]
@@ -133,8 +133,8 @@ class Timeline(unittest.TestCase):
         for command in ('回退会话 1','分叉到 1'):
             msg,q,_=self.bridge(command)
             self.assertIsNotNone(q,msg[:250])
-            option=http.clicked_label(q,'仅允许本次')
-            self.assertRegex(option,r'^仅允许本次·[0-9A-F]{6}$')
+            option=http.question(q)['options'][1]['label']
+            self.assertEqual(option,'仅允许本次')
             _,next_q,_=self.bridge(command,card=q,choice='拒绝')
             self.assertIsNone(next_q)
             self.assertEqual(self.state().session,original)

@@ -125,9 +125,9 @@ class Slim(unittest.TestCase):
             job=cls.Native(t,self.f.repo,None)
             job.run('/context')
             self.assertEqual(job.resume,sid)
+            self.assertEqual(job.settings,{})
             if slim:
                 self.assertEqual(job.active,FULL)
-                self.assertEqual(set(job.ask),FULL)
                 sid=st.session
             else:
                 self.assertEqual(st.session,sid)
@@ -154,6 +154,7 @@ class Slim(unittest.TestCase):
         self.assertIn('不加载额外扩展',text)
         self.assertIn('synthetic-done',text)
         self.assertEqual(json.dumps(st.config_ref),before)
-        self.assertEqual(c.config_apply(st,FULL,None)['permissions']['deny'],['Write'])
+        self.assertEqual(c.config_apply(st)['permissions'],{'deny':['Write'],'ask':['Read']})
+        self.assertEqual(self.rows('args')[0]['ask'],['Read'])
 
 if __name__=='__main__':unittest.main(verbosity=2)

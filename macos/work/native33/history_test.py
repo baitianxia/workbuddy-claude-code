@@ -51,7 +51,7 @@ class SessionTests(unittest.TestCase):
     def bind(self,name):
         s=self.store.state(self.b,name,str(self.folder))
         s.origin,s.pin=self.folder,m._identity(self.folder)
-        s.mode='逐次审批'
+        s.mode='跟随 Claude Code'
         return s
     def turn(self):
         t=m.Turn(self.b,self.s,sid(),'/context',True)
@@ -218,7 +218,7 @@ class SessionTests(unittest.TestCase):
         self.answers=[m.YES]
         self.assertIn('已恢复',self.msg('/resume '+fork))
         self.assertEqual(self.s.session,fork)
-        self.assertEqual(self.s.mode,'逐次审批')
+        self.assertEqual(self.s.mode,'跟随 Claude Code')
         self.assertEqual(self.s.origin,self.folder)
         self.assertEqual(len(self.cards),3)
 

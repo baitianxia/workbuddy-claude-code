@@ -52,7 +52,14 @@ class Interaction(unittest.TestCase):
         compile(script,'fixture','exec')
         cli.write_text(script)
     def code(self,card):
-        return re.search(r'(?:反馈|回答) ([0-9a-f]{8}) 文字',http.question(card)['question'])[1]
+        question=http.question(card)
+        prompt=question['question']
+        if question['header'] not in ('Claude 提问','反馈意见'):
+            self.assertNotRegex(prompt,r'反馈 [0-9a-f]{8}')
+            prompt=self.chat('任务进度')[0]
+        match=re.search(r'(?:反馈|回答) ([0-9a-f]{8}) 文字',prompt)
+        self.assertIsNotNone(match,prompt)
+        return match[1]
     def chat(self,text,request=None,**kw):
         return self.f.exchange(self.s,request or http.rid(),text=text,**kw)
     def state(self):
@@ -137,6 +144,7 @@ class Interaction(unittest.TestCase):
         _,card=self.send('检查命令')
         _,next_card=self.answer(card,'拒绝并反馈')
         self.assertEqual('反馈意见',http.question(next_card)['header'])
+        self.assertTrue(self.code(next_card))
         text,repeat=self.answer(next_card,'缩小改动')
         self.assertTrue(repeat,text)
         self.assertIn('缩小',self.rows('denied')[0]['reason'])

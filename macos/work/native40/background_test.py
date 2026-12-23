@@ -14,7 +14,6 @@ class Background(unittest.TestCase):
     fixture=h.Interaction.fixture
     rows=h.Interaction.rows
     state=h.Interaction.state
-    code=h.Interaction.code
     def launch(self,mode='echo',text='检查当前项目',stream=True):
         if mode:self.fixture(mode)
         msg,card=self.send('后台任务 '+text,stream)
@@ -74,7 +73,11 @@ class Background(unittest.TestCase):
         self.assertIn('接回任务',self.chat('追加指令 允许')[0])
         pending=self.state().current.pending
         self.assertIn('接回',self.f.exchange(self.s,start,card=pending)[0])
-        self.assertIn('接回',self.chat('反馈 '+self.code(pending)+' 不执行')[0])
+        code=self.state().current.reply_key
+        self.assertTrue(code)
+        self.assertNotIn(code,state)
+        self.assertNotIn(code,http.question(pending)['question'])
+        self.assertIn('接回',self.chat('反馈 '+code+' 不执行')[0])
         self.assertFalse(self.rows('fixture-ok'))
         self.assertIn('审批卡片',self.chat('接回任务',tools=False)[0])
         body,card=self.send('接回任务')
@@ -214,8 +217,8 @@ class Background(unittest.TestCase):
         self.assertIsNone(q)
         self.assertTrue(self.state().current.detached)
         msg,q=self.send('接回任务')
-        self.assertIn('手填完整选项和编号也视为授权',http.question(q)['question'])
-        self.assertRegex(http.question(q)['options'][1]['label'],r'^仅允许本次·[0-9A-F]{6}$')
+        self.assertIn('在卡内输入完整选项名也会生效。',http.question(q)['question'])
+        self.assertEqual(http.question(q)['options'][1]['label'],'仅允许本次')
         self.assertIn('拒绝',self.answer(q,'拒绝')[0])
         self.assertFalse(self.rows('fixture-ok'))
     def test_results_prompt_reaches_cli(self):

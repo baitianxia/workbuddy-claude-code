@@ -18,7 +18,7 @@ class ActiveSettings(unittest.TestCase):
             'deny':['Read','Bash','Edit'],'ask':['Grep(./docs/**)'],'allow':['Write']})
         self.act()
         sid=None
-        for mode,plan in [('逐次审批',False),('逐次审批',True),('只读',False),('逐次审批',False)]:
+        for mode,plan in [('跟随 Claude Code',False),('跟随 Claude Code',True),('只读',False),('跟随 Claude Code',False)]:
             with self.subTest(mode=mode,plan=plan):
                 self.st.mode=mode
                 self.st.planning=plan
@@ -31,10 +31,10 @@ class ActiveSettings(unittest.TestCase):
                 self.assertEqual(self.st.session,sid)
                 self.assertFalse({'Read','Bash','Edit'} & job.active)
                 self.assertIn('Grep',job.active)
-                self.assertEqual('Write' in job.active,mode=='逐次审批' and not plan)
+                self.assertEqual('Write' in job.active,mode=='跟随 Claude Code' and not plan)
                 if plan or mode=='只读':
                     self.assertLessEqual(job.active,{'Glob','Grep','AskUserQuestion'})
-                self.assertIn('Grep(./docs/**)',job.settings['permissions']['ask'])
+                self.assertEqual(job.settings['permissions']['ask'],['Grep(./docs/**)'])
                 self.assertNotIn('allow',job.settings['permissions'])
                 self.allowed=False
                 self.assertIsNone(job._grant('Grep',dict(pattern='hello',path='.')))
@@ -47,7 +47,7 @@ class ActiveSettings(unittest.TestCase):
         self.assertIn('skill',self.st.config_ref)
         before=len(self.cards)
         with ExitStack() as stack:
-            for mode,plan in [('只读',False),('逐次审批',True)]:
+            for mode,plan in [('只读',False),('跟随 Claude Code',True)]:
                 self.st.mode=mode
                 self.st.planning=plan
                 self.assertIsNone(m.config_extra(self.turn,stack,None))

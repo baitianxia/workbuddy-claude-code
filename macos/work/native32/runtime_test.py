@@ -78,7 +78,7 @@ class Runtime(unittest.TestCase):
         self.addCleanup(setattr,m,'REAL_HOME',m.REAL_HOME)
         m.REAL_HOME=self.root/'fake-home'
         self.st=m.State(self.bridge,str(self.repo))
-        self.st.mode='逐次审批'
+        self.st.mode='跟随 Claude Code'
         self.st.origin=self.repo
         self.st.pin=m._identity(self.repo)
         self.turn=Turn(self.st,self.bridge)
@@ -91,12 +91,21 @@ class Runtime(unittest.TestCase):
     def answers(self,sub='can_use_tool'):
         return [r['answer']['response'] for r in self.rows('response') if r['sub']==sub]
 
+    def select_settings(self):
+        d=self.repo/'.claude'
+        d.mkdir(mode=0o700)
+        p=d/'settings.json'
+        p.write_text(json.dumps(dict(permissions=dict(ask=['Read(./docs/**)'],deny=['Bash(curl *)']))))
+        p.chmod(0o600)
+        _,stamp,_=m._cfg_preferences(self.st,'project')
+        self.st.config_ref=dict(binding=m._cfg_bind(self.st),prefs=dict(source='project',stamp=stamp))
+
     def play(self,scenario,blocked=None):
         (self.root/'scenario').write_text(scenario)
         self.log.write_text('')
         extra=None
         if scenario in ('mcp','mcp-failed','bad-extension','mcp-denied'):
-            extra=SimpleNamespace(servers=('demo',),ask=('mcp__demo__*',),args=(),skills=('demo',),agents=('reader',))
+            extra=SimpleNamespace(servers=('demo',),args=(),skills=('demo',),agents=('reader',))
         self.job=m.Native(self.turn,self.repo,extra)
         try:
             if blocked:
@@ -112,10 +121,14 @@ class Runtime(unittest.TestCase):
             self.assertFalse(self.job.reader.is_alive())
         self.assertEqual(self.job.proc.returncode,0,self.observed)
         self.assertEqual(len(self.rows('initialize')),1)
+        args,=self.rows('args')
+        self.assertEqual(args['perm'],'plan' if self.st.planning else None)
+        selected=bool(getattr(self.st,'config_ref',None))
+        self.assertEqual(args['ask'],['Read(./docs/**)'] if selected else [])
+        self.assertEqual(len(self.rows('get_settings')),int(selected))
         if not blocked:
             self.assertEqual([r['prompt'] for r in self.rows('user')],[self.prompt])
             self.assertEqual(len(self.rows('result')),1)
-            self.assertEqual(len(self.rows('get_settings')),1)
             self.assertTrue(self.st.receipt['ok'])
             self.assertIsNotNone(self.st.session)
         return ''.join(self.turn.parts)
@@ -126,7 +139,7 @@ class Runtime(unittest.TestCase):
         self.assertEqual(output.count('synthetic-done'),1)
         self.assertEqual([x[0] for x in self.turn.cards],['命令审批'])
         self.assertIn('pwd',self.turn.cards[0][1])
-        self.assertEqual(self.answers('hook_callback')[0]['hookSpecificOutput']['permissionDecision'],'ask')
+        self.assertEqual([r['sub'] for r in self.rows('response')],['can_use_tool'])
         result=self.answers()[0]
         self.assertEqual(result,dict(behavior='allow',updatedInput=PROBE['input'],toolUseID='use-1'))
         self.assertEqual(self.rows('fixture-ok')[0]['name'],PROBE['name'])
@@ -194,7 +207,8 @@ class Runtime(unittest.TestCase):
     def test_nested(self):
         self.play('nested')
         self.assertEqual(self.turn.cards[0][0],'命令审批')
-        self.assertEqual(self.answers('hook_callback')[0]['hookSpecificOutput']['permissionDecision'],'ask')
+        self.assertEqual([r['sub'] for r in self.rows('response')],['can_use_tool'])
+        self.assertEqual(self.answers()[0]['behavior'],'allow')
 
     def test_tool_error(self):
         self.play('tool-error')
@@ -203,8 +217,9 @@ class Runtime(unittest.TestCase):
     def test_unknown(self):
         self.play('unknown',m.Blocked)
         self.assertFalse(self.turn.cards)
-        self.assertEqual(self.answers('hook_callback')[0]['hookSpecificOutput']['permissionDecision'],'deny')
+        self.assertEqual([r['sub'] for r in self.rows('response')],['can_use_tool'])
         self.assertEqual(self.answers()[0]['behavior'],'deny')
+        self.assertFalse(self.rows('fixture-ok'))
 
     def test_unsupported(self):
         self.play('unsupported')
@@ -243,18 +258,45 @@ class Runtime(unittest.TestCase):
     def test_read(self):
         self.st.mode='只读'
         self.play('read')
-        self.assertFalse(self.turn.cards)
+        self.assertEqual([x[0] for x in self.turn.cards],['读取审批'])
+        self.assertEqual(self.answers()[0]['behavior'],'allow')
         self.assertNotIn('Bash',self.rows('args')[0]['tools'])
+
+    def test_native_read_denied(self):
+        self.turn.ok=False
+        self.play('read',m.Blocked)
+        self.assertEqual([x[0] for x in self.turn.cards],['读取审批'])
+        self.assertEqual(self.answers()[0]['behavior'],'deny')
+        self.assertFalse(self.rows('fixture-ok'))
+
+    def test_read_only_rejects_bash(self):
+        self.st.mode='只读'
+        self.play('bash',m.Blocked)
+        self.assertFalse(self.turn.cards)
+        self.assertEqual(self.answers()[0]['behavior'],'deny')
+        self.assertFalse(self.rows('fixture-ok'))
 
     def test_plan(self):
         self.st.planning=True
         self.play('plan')
+        self.assertEqual([x[0] for x in self.turn.cards],['读取审批'])
         self.assertEqual(self.rows('args')[0]['perm'],'plan')
         self.assertNotIn('Edit',self.rows('args')[0]['tools'])
+
+    def test_cli_effective_permissions_do_not_trigger_bridge_prompts(self):
+        self.select_settings()
+        for scenario in ('extra-allow','disabled-hooks'):
+            with self.subTest(scenario=scenario):
+                self.turn=Turn(self.st,self.bridge)
+                self.play(scenario)
+                self.assertFalse(self.turn.cards)
+                self.assertFalse(self.rows('response'))
 
 
 def check_failure(scenario):
     def test(self):
+        if scenario in ('missing-ask','missing-deny'):
+            self.select_settings()
         self.play(scenario,m.Blocked)
         if scenario in ('duplicate-id','duplicate-tool'):
             self.assertEqual(len(self.turn.cards),1)
@@ -262,7 +304,7 @@ def check_failure(scenario):
         else:
             self.assertFalse(self.turn.cards)
             self.assertFalse(self.answers())
-        if scenario in ('no-hooks','bad-mode','missing-ask','disabled-hooks','extra-allow','mcp-failed'):
+        if scenario in ('bad-mode','missing-ask','missing-deny','mcp-failed'):
             self.assertFalse(self.rows('user'))
     return test
 
@@ -275,7 +317,7 @@ def check_delegation(scenario,title):
     return test
 
 
-for scenario in ('no-hooks','bad-mode','missing-ask','disabled-hooks','extra-allow','mcp-failed',
+for scenario in ('bad-mode','missing-ask','missing-deny','mcp-failed',
                  'bad-model','bad-folder','wrong-mode','bad-tools','pre-init','foreign-result',
                  'bad-extension','background','outside','duplicate-id','duplicate-tool'):
     setattr(Runtime,'test_'+scenario.replace('-','_'),check_failure(scenario))

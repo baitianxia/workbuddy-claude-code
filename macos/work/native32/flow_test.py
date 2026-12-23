@@ -25,7 +25,7 @@ class Exchange(unittest.TestCase):
         self.f.task(self.s)
         response=self.send('连接项目')
         self.assertEqual(http.question(response[1])['header'],'项目授权')
-        self.assertIsNone(self.answer(response[1],'逐次审批')[1])
+        self.assertIsNone(self.answer(response[1],'跟随 Claude Code')[1])
     def send(self,text,stream=True):
         self.r=http.rid()
         return self.f.exchange(self.s,self.r,text=text,stream=stream)
@@ -77,6 +77,34 @@ class Exchange(unittest.TestCase):
         self.assertEqual([x['prompt'] for x in self.rows('user')],[prompt])
         self.answer(card)
         self.assertEqual(len(self.rows('fixture-ok')),1)
+    def test_native_decision_no_card(self):
+        for mode in ('cli-allowed','cli-denied'):
+            with self.subTest(mode=mode):
+                self.fixture(mode)
+                body,card=self.send('请查看当前目录')
+                self.assertIsNone(card,body)
+                self.assertIn('synthetic-done',body)
+                self.assertFalse(self.rows('response'))
+                self.assertFalse(self.rows('get_settings'))
+                self.assertFalse(self.rows('error'))
+                args,=self.rows('args')
+                self.assertIsNone(args['perm'])
+                self.assertEqual(args['ask'],[])
+                decision,=self.rows('native-decision')
+                self.assertEqual(decision['denied'],mode=='cli-denied')
+                receipt=self.f.m.one.states[self.s].receipt
+                self.assertEqual((receipt['completed'],receipt['errors']),
+                                 (0,1) if mode=='cli-denied' else (1,0))
+    def test_native_read_confirmation(self):
+        self.fixture('read')
+        _,q=self.send('请读取样例')
+        self.assertEqual(http.question(q)['header'],'读取审批')
+        self.assertFalse(self.rows('response'))
+        self.assertIn('拒绝',self.answer(q,'拒绝')[0])
+        response,=self.rows('response')
+        self.assertEqual(response['sub'],'can_use_tool')
+        self.assertEqual(response['answer']['response']['behavior'],'deny')
+        self.assertFalse(self.rows('fixture-ok'))
     def test_withdrawn_card(self):
         self.fixture('withdraw')
         _,card=self.send('请执行测试')

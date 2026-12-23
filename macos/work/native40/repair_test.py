@@ -74,9 +74,6 @@ class Repair(unittest.TestCase):
         source = source[:start] + OUTPUT + source[source.index('def main():', start):]
         start = source.index("    if mode=='cancel':")
         source = source[:start] + DIALOG + source[source.index("sid=option('--resume')", start):]
-        # A policy may reject a tool before the host permission request.
-        source = source.replace("    if mode=='unknown':",
-                                "    if decision['permissionDecision']=='deny':return\n    if mode=='unknown':")
         compile(source, str(cli), 'exec')
         cli.write_text(source)
 
@@ -116,6 +113,9 @@ class Repair(unittest.TestCase):
         self.stopped(self.answer(again), ['Bash', 'Read', 'Edit', 'Bash'], 3)
         args, = self.rows('args')
         self.assertCountEqual(args['tools'], TOOLS)
+        self.assertCountEqual(args['ask'], TOOLS)
+        self.assertEqual(args['perm'],'default')
+        self.assertEqual(len(self.rows('get_settings')),1)
         turns = self.rows('turn')
         self.assertEqual(len({x['pid'] for x in turns}), 1)
         self.assertEqual(len({x['sid'] for x in turns}), 1)
@@ -149,6 +149,22 @@ class Repair(unittest.TestCase):
     def test_refuse_initial(self):
         self.stopped(self.answer(self.begin(), '拒绝'), [], 1)
 
+    def test_respect_selected_read_rule(self):
+        root=self.f.repo/'.claude'
+        root.mkdir(mode=0o700)
+        path=root/'settings.json'
+        path.write_text('{"permissions":{"ask":["Read(./sample.txt)"]}}')
+        path.chmod(0o600)
+        cli=self.f.mod
+        state=self.f.m.one.states[self.s]
+        _,stamp,_=cli._cfg_preferences(state,'project')
+        state.config_ref=dict(binding=cli._cfg_bind(state),prefs=dict(source='project',stamp=stamp))
+        text,card=self.answer(self.begin())
+        self.assertIsNotNone(card,text)
+        self.assertEqual(f.http.question(card)['header'],'读取审批')
+        self.assertIn('Read(./sample.txt)',self.rows('args')[0]['ask'])
+        self.stopped(self.answer(card,'拒绝'),['Bash'],2)
+
     def test_refuse_edit(self):
         self.stopped(self.answer(self.edit_card(), '拒绝'), ['Bash', 'Read'], 2)
 
@@ -176,6 +192,9 @@ class Repair(unittest.TestCase):
         self.stopped(self.answer(self.begin('ordinary', message)), ['Bash'], 1)
         self.assertEqual(self.rows('turn')[0]['text'], message)
         self.assertIn('Skill', self.rows('args')[0]['tools'])
+        self.assertEqual(self.rows('args')[0]['ask'], [])
+        self.assertIsNone(self.rows('args')[0]['perm'])
+        self.assertFalse(self.rows('get_settings'))
 
 
 if __name__ == '__main__':

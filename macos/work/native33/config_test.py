@@ -38,7 +38,7 @@ class Test(unittest.TestCase):
         self.b.store=self.store
         self.addCleanup(self.store.__exit__,None,None,None)
         self.st=self.store.state(self.b,'probe',str(self.repo))
-        self.st.mode='逐次审批'
+        self.st.mode='跟随 Claude Code'
         self.st.origin=self.repo
         self.st.pin=m._identity(self.repo)
         self.turn=m.Turn(self.b,self.st,'rid','/context',True)
@@ -70,7 +70,7 @@ class Test(unittest.TestCase):
         self.choices=list(answers) or ['用户配置']
         return m.config_action(self.turn,command)
     def cfg(self):
-        return m.config_apply(self.st,{'Read','AskUserQuestion','Edit','Bash'})
+        return m.config_apply(self.st)
     def skill(self):
         sk=self.project/'skills'/'badge'
         sk.mkdir(parents=True,mode=0o700)
@@ -81,14 +81,13 @@ class Test(unittest.TestCase):
         self.u.write_text('{')
         self.assertIsNone(self.act('普通开发需求'))
         self.assertFalse(self.cards)
-        self.assertEqual(set(self.cfg()),{'permissions'})
+        self.assertEqual(self.cfg(),{})
     def test_prompt_filters(self):
         self.act()
         cfg=self.cfg()
         self.assertEqual(cfg['language'],'简体中文')
         self.assertIn('Read(.env)',cfg['permissions']['deny'])
-        self.assertIn('Read(./docs/**)',cfg['permissions']['ask'])
-        self.assertIn('Edit',cfg['permissions']['ask'])
+        self.assertEqual(cfg['permissions']['ask'],['Read(./docs/**)'])
         self.assertNotIn('allow',cfg['permissions'])
         dumped=json.dumps([cfg,self.emitted,self.st.config_ref])
         for key in ('ISOLATE','SENSITIVE','DO-NOT-RUN','Read(.env)-SENSITIVE'):
@@ -142,11 +141,20 @@ class Test(unittest.TestCase):
             cfg=self.cfg()
             del cfg['permissions'][missing]
             with self.assertRaises(m.Blocked):m.config_verify(self.cfg(),cfg)
-    def test_read_ask(self):
+    def test_native_read_ask(self):
         self.act()
         self.allowed=False
-        self.assertFalse(m.config_read(self.st,self.turn,'Read',{'file_path':'docs/welcome.txt'}))
-        self.assertTrue(m.config_read(self.st,self.turn,'Grep',{}))
+        self.assertFalse(m.confirm_read(self.turn,'Read',{'file_path':'docs/welcome.txt'}))
+        self.assertFalse(m.confirm_read(self.turn,'Grep',{'pattern':'sample'}))
+        self.assertEqual(self.cards[-2:],['读取审批']*2)
+    def test_repair_ask_is_scoped(self):
+        self.act()
+        before=self.cfg()
+        tools={'Read','Glob','Grep','Bash','Edit'}
+        rules=m.config_apply(self.st,repair_tools=tools)['permissions']
+        self.assertEqual(set(rules['ask']),tools|{'Read(./docs/**)'})
+        self.assertEqual(rules['deny'],before['permissions']['deny'])
+        self.assertEqual(self.cfg(),before)
     def test_reset(self):
         self.act()
         self.allowed=False
@@ -155,7 +163,7 @@ class Test(unittest.TestCase):
         self.allowed=True
         self.act('重置配置')
         self.assertNotIn('language',self.cfg())
-        self.assertIn('Edit',self.cfg()['permissions']['ask'])
+        self.assertEqual(self.cfg(),{})
     def test_bad_identity(self):
         self.act()
         self.st.binding='another'
@@ -209,7 +217,7 @@ class Test(unittest.TestCase):
                 self.assertIn('Read(.env)',job.settings['permissions']['deny'])
             else:
                 options=[CLAUDE,'--restricted','--strict-mcp-config','--setting-sources','','--model',self.b.model,'--tools','Skill,Read',
-                     '--permission-mode','manual','--permission-prompts','host','--permission-prompt-tool','stdio','--settings',json.dumps(self.cfg()),
+                     '--permission-prompt-tool','stdio','--settings',json.dumps(self.cfg()),
                      '--verbose','--input-format','stream-json','--output-format','stream-json',*extra.args,'-p']
                 packets=[dict(type='control_request',request_id=n,request={'subtype':n}) for n in ('initialize','get_settings')]
                 packets.append(dict(type='user',session_id='',parent_tool_use_id=None,message=dict(role='user',content='/context')))

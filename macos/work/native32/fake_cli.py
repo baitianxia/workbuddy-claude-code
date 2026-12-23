@@ -70,14 +70,14 @@ def call(name,params,n=1):
     parent='agent-1' if mode=='nested' else None
     send('assistant',parent_tool_use_id=parent,session_id=sid,
          message=dict(content=[dict(type='tool_use',id=tid,name=name,input=params)]))
-    hook=request('hook-'+key,'hook_callback',callback_id='wb-permissions',tool_use_id=tid,
-                 input=dict(hook_event_name='PreToolUse',tool_name=name,tool_input=params,tool_use_id=tid))
-    decision=hook['hookSpecificOutput']
-    assert decision['hookEventName']=='PreToolUse'
-    if mode=='unknown':
-        assert decision['permissionDecision']=='deny'
-    else:
-        assert decision['permissionDecision']=='ask'
+    # A tool_use event is informational. Only can_use_tool requests user input.
+    if mode in ('cli-allowed','cli-denied'):
+        denied=mode=='cli-denied'
+        record('native-decision',name=name,denied=denied)
+        send('user',session_id=sid,parent_tool_use_id=parent,message=dict(content=[
+            dict(type='tool_result',tool_use_id=tid,is_error=denied,
+                 content='Permission denied' if denied else 'fixture-output')]))
+        return
     rid='permit-1' if mode=='duplicate-id' else 'permit-'+key
     if mode=='withdraw':
         send('control_request',request_id=rid,request=dict(subtype='can_use_tool',tool_name=name,tool_use_id=tid,input=params))
@@ -104,24 +104,29 @@ def call(name,params,n=1):
 def main():
     assert sys.flags.isolated
     assert option('--input-format')==option('--output-format')=='stream-json'
-    assert option('--permission-prompts')=='host' and option('--permission-prompt-tool')=='stdio'
+    assert '--permission-prompts' not in sys.argv and option('--permission-prompt-tool')=='stdio'
     assert '--restricted' in sys.argv and '--strict-mcp-config' in sys.argv and '--include-partial-messages' in sys.argv
     assert option('--setting-sources')==''
     tools=option('--tools').split(',')
-    perm=option('--permission-mode')
-    cfg=json.loads(option('--settings'))
-    ask=cfg['permissions']['ask']
-    assert set(tools)<=set(ask)
-    record('args',resume=option('--resume'),tools=tools,perm=perm,ask=ask)
+    selected=option('--permission-mode')
+    perm=selected or 'default'
+    assert perm in ('default','plan')
+    assert '--dangerously-skip-permissions' not in sys.argv
+    cfg=json.loads(option('--settings','{}'))
+    assert ('--settings' in sys.argv)==bool(cfg)
+    permissions=cfg.get('permissions',{})
+    assert not permissions.get('allow')
+    record('args',resume=option('--resume'),tools=tools,perm=selected,ask=permissions.get('ask',[]))
     key,init=handshake('initialize')
-    pre=init['hooks']['PreToolUse']
-    assert len(pre)==1 and pre[0]['hookCallbackIds']==['wb-permissions']
-    reply(key,dict(hooks_applied=(mode!='no-hooks'),current_permission_mode='not-supported' if mode=='bad-mode' else perm))
-    key,_=handshake('get_settings')
-    if mode=='missing-ask':cfg['permissions']['ask']=[]
-    if mode=='extra-allow':cfg['permissions']['allow']=['Read']
-    if mode=='disabled-hooks':cfg['disableAllHooks']=True
-    reply(key,dict(effective=cfg))
+    assert not init.get('hooks')
+    reply(key,dict(current_permission_mode='not-supported' if mode=='bad-mode' else perm))
+    if cfg:
+        key,_=handshake('get_settings')
+        if mode=='missing-ask':cfg['permissions']['ask']=[]
+        if mode=='missing-deny':cfg['permissions']['deny']=[]
+        if mode=='extra-allow':cfg['permissions']['allow']=['Read']
+        if mode=='disabled-hooks':cfg['disableAllHooks']=True
+        reply(key,dict(effective=cfg))
     extra=mode in ('mcp','mcp-failed','bad-extension','mcp-denied')
     servers=[]
     if extra:
@@ -139,7 +144,7 @@ def main():
     if mode=='bad-tools':tools.append('Unregistered')
     send('system',subtype='init',session_id=sid,tools=tools,
          cwd=str(repo.parent) if mode=='bad-folder' else str(repo),
-         permissionMode='plan' if mode=='wrong-mode' else perm,
+         permissionMode='bypassPermissions' if mode=='wrong-mode' else perm,
          model='wrong-model' if mode=='bad-model' else option('--model'),
          mcp_servers=servers,agents=['reader'],skills=[] if mode=='bad-extension' else ['demo'],
          slash_commands=['context','compact'],claude_code_version='fixture')
@@ -168,7 +173,7 @@ def main():
         call('Read',dict(file_path='sample.txt' if mode!='outside' else '../other'))
     elif mode=='unknown':
         call('Unregistered',{})
-    elif mode in ('bash','withdraw','duplicate-id','duplicate-tool','twice','nested','tool-error','background'):
+    elif mode in ('bash','cli-allowed','cli-denied','withdraw','duplicate-id','duplicate-tool','twice','nested','tool-error','background'):
         inp={'command':'pwd'}
         if mode=='background':inp['run_in_background']=True
         call('Bash',inp)

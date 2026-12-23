@@ -93,7 +93,7 @@ def probe_storage(fs,home):
 
 def prepare(mode,home):
     if mode in ('setup','check') and BUNDLE!=home:
-        print('WorkBuddy × Claude Code  |  Windows 试用版 47\n正在校验安装包…',flush=True)
+        print('WorkBuddy × Claude Code  |  Windows 试用版 48\n正在校验安装包…',flush=True)
         code=review(BUNDLE)
         print('安装包校验通过。正在检查安装目录和文件权限…',flush=True)
         fs=verified_module(BUNDLE,code)

@@ -112,14 +112,6 @@ def question(card):
     return q
 
 
-def clicked_label(card,label):
-    """A named click returns the entire current option. No wire normalization."""
-    rows=[o['label'] for o in question(card)['options']]
-    if label in rows:return label
-    candidates=[x for x in rows if x.startswith(label+'·') and len(x)==len(label)+7]
-    return candidates[0] if len(candidates)==1 else label
-
-
 class Desktop:
     def __init__(self,root,fake,engine):
         self.root,self.fake=root,fake
@@ -213,14 +205,13 @@ class Desktop:
 
     def exchange(self,sid,request,*,text='连接项目',project=None,card=None,choice=None,
                  stream=True,client='workbuddy',tools=True,token='wb-local',expected=200,
-                 origin=False,structured=False,literal=False):
+                 origin=False,structured=False):
         self.peer=client
         path=self.repo if project is None else project
         raw='x'*43+'<user_info>\nWorkspace Folder: '+str(path)+'\n</user_info>\n<context>desktop</context>\n<user_query>'+text+'</user_query>'
         messages=[dict(role='system',content='desktop'),dict(role='user',content=raw)]
         if card:
             label=choice if choice is not None else self.mod.YES
-            if not literal:label=clicked_label(card,label)
             title=question(card)['question']
             call=copy.deepcopy(card)
             if structured:
@@ -317,10 +308,10 @@ class Messages(unittest.TestCase):
         self.assertIn(contains,msg)
         return msg
     def state(self):return self.f.m.one.states[self.sid]
-    def connect(self,mode='逐次审批',stream=True):
+    def connect(self,mode='跟随 Claude Code',stream=True):
         before=len(self.f.history)
         q=self.expect(self.msg('连接项目',stream=stream),'项目授权')
-        self.assertEqual({x['label'] for x in question(q)['options']},{clicked_label(q,s) for s in ('只读','逐次审批','仅对话')})
+        self.assertEqual([x['label'] for x in question(q)['options']],['仅对话','只读','跟随 Claude Code'])
         self.assertIn(str(self.f.repo),question(q)['question'])
         self.assertIsNone(self.state().origin)
         self.final(self.answer(q,mode,stream=stream),mode)
@@ -332,15 +323,33 @@ class Messages(unittest.TestCase):
         n=len(self.f.grants)
         q=self.expect(self.msg('demo-command'),'命令审批')
         self.assertEqual(len(self.f.grants),n)
-        self.assertEqual({v['label'] for v in question(q)['options']},{self.f.mod.NO,clicked_label(q,self.f.mod.YES)})
+        self.assertEqual([v['label'] for v in question(q)['options']],[self.f.mod.NO,self.f.mod.YES])
         return q
 
     def test_project_and_status(self):
         self.connect()
         msg=self.final(self.msg('桥接状态'),self.f.mod.VERSION)
-        self.assertIn('逐次审批',msg)
+        self.assertIn('跟随 Claude Code',msg)
         self.assertFalse(self.f.history)
         self.assertGreaterEqual(len(self.f.origins),3)
+
+    def test_previous_mode_requires_new_project_consent(self):
+        previous=self.connect()
+        request=self.r
+        state=self.state()
+        state.mode='逐次审批'
+        state.session=task_id()
+        state.extensions=True
+        self.f.m.store.save(state)
+        self.f.restart()
+        self.final(self.msg('桥接状态'),'未连接')
+        self.assertIsNone(self.state().session)
+        self.assertIsNone(self.state().origin)
+        self.assertFalse(self.state().extensions)
+        self.final(self.f.exchange(self.sid,request,card=previous,choice='跟随 Claude Code'))
+        self.assertIsNone(self.state().origin)
+        current=self.connect()
+        self.assertNotEqual(previous['id'],current['id'])
 
     def test_read_only_json(self):
         self.connect('只读',stream=False)
@@ -535,7 +544,7 @@ class Messages(unittest.TestCase):
         self.assertIsNone(self.f.history[-1][-1])
         self.assertNotEqual(self.state().session,session)
         self.sid=sid
-        self.assertEqual(self.state().mode,'逐次审批')
+        self.assertEqual(self.state().mode,'跟随 Claude Code')
         self.assertEqual(self.state().session,session)
 
     def test_retired_commands_are_transparent(self):
@@ -550,8 +559,8 @@ class Messages(unittest.TestCase):
     def test_first_question_continues_once(self):
         q=self.expect(self.msg('first'),'项目授权')
         self.assertFalse(self.f.history)
-        self.final(self.answer(q,'逐次审批'),'synthetic-output first')
-        self.final(self.answer(q,'逐次审批'))
+        self.final(self.answer(q,'跟随 Claude Code'),'synthetic-output first')
+        self.final(self.answer(q,'跟随 Claude Code'))
         self.assertEqual(self.f.history,[('first',self.f.repo,None)])
 
     def test_clear_context(self):
@@ -626,7 +635,7 @@ class Messages(unittest.TestCase):
         self.f.repo.mkdir()
         (self.f.repo/'.git').mkdir()
         try:
-            self.final(self.answer(q,'逐次审批'))
+            self.final(self.answer(q,'跟随 Claude Code'))
             self.assertIsNone(self.state().origin)
         finally:
             (self.f.repo/'.git').rmdir()
@@ -728,7 +737,7 @@ class Messages(unittest.TestCase):
         self.final(self.msg('/stop'),'没有')
         stopped=self.r
         self.f.restart()
-        self.final(self.msg('桥接状态'),'逐次审批')
+        self.final(self.msg('桥接状态'),'跟随 Claude Code')
         self.replay_stop(stopped)
 
     def test_stop_active_cold_replay(self):
@@ -737,7 +746,7 @@ class Messages(unittest.TestCase):
         stopped=self.r
         self.check_interrupted(worker,out)
         self.f.restart()
-        self.final(self.msg('桥接状态'),'逐次审批')
+        self.final(self.msg('桥接状态'),'跟随 Claude Code')
         self.replay_stop(stopped)
 
     def test_stop_hot_replay(self):
@@ -746,7 +755,7 @@ class Messages(unittest.TestCase):
         stopped=self.r
         self.f.stage(ENGINE)
         self.f.reload()
-        self.final(self.msg('桥接状态'),'逐次审批')
+        self.final(self.msg('桥接状态'),'跟随 Claude Code')
         self.replay_stop(stopped,'/interrupt')
 
     def test_existing_request_cannot_become_stop(self):
@@ -759,7 +768,7 @@ class Messages(unittest.TestCase):
         self.final(self.msg('previous'),'synthetic-output previous')
         old=self.r
         self.f.restart()
-        self.final(self.msg('桥接状态'),'逐次审批')
+        self.final(self.msg('桥接状态'),'跟随 Claude Code')
         self.replay_stop(old,exact=False)
 
     def test_expired_approval_and_late_control(self):
@@ -782,7 +791,8 @@ class Messages(unittest.TestCase):
 
 def old_upgrade(self,hot):
     q=self.expect(self.msg('连接项目'),'项目授权')
-    self.final(self.answer(q,'逐次审批'),'逐次审批')
+    legacy,=[x['label'] for x in question(q)['options'] if x['label'].startswith('逐次审批')]
+    self.final(self.answer(q,legacy),'逐次审批')
     state=self.state()
     self.assertEqual(state.origin,self.f.repo)
     old_session=state.session=task_id()
@@ -800,7 +810,7 @@ def old_upgrade(self,hot):
     self.assertIsNone(self.state().session)
     self.assertFalse(self.state().planning)
     self.assertFalse(self.state().extensions)
-    self.final(self.f.exchange(self.sid,previous,card=q,choice='逐次审批'))
+    self.final(self.f.exchange(self.sid,previous,card=q,choice=legacy))
     self.assertIsNone(self.state().origin)
     self.assertFalse(self.f.history)
     fresh=self.connect()
@@ -811,7 +821,7 @@ def old_upgrade(self,hot):
     path=self.state().base/'ledger.json'
     self.assertEqual(json.loads(path.read_bytes())['v'],2)
     self.f.restart()
-    self.final(self.msg('桥接状态'),'逐次审批')
+    self.final(self.msg('桥接状态'),'跟随 Claude Code')
 
 
 if __name__=='__main__':

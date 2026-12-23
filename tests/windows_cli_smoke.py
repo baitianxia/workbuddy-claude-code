@@ -16,6 +16,9 @@ HERE = Path(__file__).resolve().parent
 APP = HERE.parent / 'windows/app'
 MODEL = 'wb-local-fixture-v1'
 FIRST, SECOND = 'WBCASE-001', 'WBCASE-002'
+WRITE_CASE, ALLOW_CASE = 'WBCASE-003-WRITE', 'WBCASE-004-WRITE'
+WRITE_DIRS = {WRITE_CASE:'Empty folder', ALLOW_CASE:'Preauthorized'}
+WRITTEN = 'WB-WRITTEN-7824'
 ANSWER1, ANSWER2 = 'WB-ALPHA-9124', 'WB-BETA-2743'
 
 
@@ -46,6 +49,8 @@ class Api(BaseHTTPRequestHandler):
         last = json.dumps(messages[-1])
         history = json.dumps(messages[:-1])
         answer = ANSWER2 if SECOND in last else ANSWER1 if FIRST in last else 'A title'
+        if ALLOW_CASE in history and 'tool_result' in last:
+            answer = WRITTEN
         self.server.requests.append((req.get('model'), answer, bool(req.get('stream')),
                                      FIRST in history and ANSWER1 in history,
                                      self.headers.get('x-api-key') == 'local-fixture'))
@@ -74,7 +79,19 @@ class Api(BaseHTTPRequestHandler):
         for token in (answer[:4], answer[4:]):
             event('content_block_delta', index=0, delta=dict(type='text_delta', text=token))
         event('content_block_stop', index=0)
-        event('message_delta', delta=dict(stop_reason='end_turn', stop_sequence=None),
+        stop = 'end_turn'
+        write = next((key for key in WRITE_DIRS if key in last and key not in history), None)
+        if write:
+            # Each case writes only in its own disposable workspace.
+            # Never use text received from a caller as a filesystem path.
+            tool = dict(type='tool_use',id='toolu_'+uuid4().hex,name='Write',input={})
+            target = self.server.documents/WRITE_DIRS[write]/'fixture.txt'
+            args = dict(file_path=str(target),content='fixture data')
+            event('content_block_start', index=1, content_block=tool)
+            event('content_block_delta', index=1, delta=dict(type='input_json_delta',partial_json=json.dumps(args)))
+            event('content_block_stop', index=1)
+            stop = 'tool_use'
+        event('message_delta', delta=dict(stop_reason=stop, stop_sequence=None),
               usage=dict(input_tokens=318, output_tokens=10))
         event('message_stop')
 
@@ -92,8 +109,8 @@ class Channel:
             raise TimeoutError('fixture deadline')
 
 
-def workspaces(engine, bridge, home, launched):
-    """Synthetic WorkBuddy requests, genuine CLI, and two independent empty folders."""
+def workspaces(engine, bridge, home, launched, *, preauthorized=False):
+    """Synthetic WorkBuddy requests, genuine CLI, and independent empty folders."""
     from types import SimpleNamespace
     import winorigin
     work = home/'.workbuddy'
@@ -107,7 +124,9 @@ def workspaces(engine, bridge, home, launched):
         for name,value in (('_WIN_ORIGIN',True),('REAL_HOME',home),('REAL_PROOF_ROOT',proof),
                            ('_wb_peer_install',lambda handler:'workbuddy')):
             stack.enter_context(patch.object(engine, name, value))
-        folders = [home/'Documents'/label for label in ('会议记录', 'Empty folder')]
+        cases = [(WRITE_DIRS[ALLOW_CASE],ALLOW_CASE,WRITTEN)] if preauthorized else [
+            ('会议记录',FIRST,ANSWER1), (WRITE_DIRS[WRITE_CASE],SECOND,ANSWER2)]
+        folders = [home/'Documents'/label for label,_,_ in cases]
         if os.name != 'nt':
             # The Windows CI job uses the real Windows path and ACL checks.
             paths = {str(folder):folder for folder in folders}
@@ -115,7 +134,7 @@ def workspaces(engine, bridge, home, launched):
             stack.enter_context(patch.object(engine,'_real_root',lambda s,b:paths.get(s)))
         before = len(launched)
         session_ids = set()
-        for folder, text, expected in zip(folders, (FIRST,SECOND), (ANSWER1,ANSWER2)):
+        for folder, (_,text,expected) in zip(folders,cases):
             folder.mkdir(parents=True,mode=0o700)
             sid, rid = str(uuid4()), uuid4().hex
             (work/'workspace/sessions'/sid).mkdir(parents=True,mode=0o700)
@@ -132,17 +151,45 @@ def workspaces(engine, bridge, home, launched):
             assert card and len(launched)==before, result
             question, = json.loads(card['function']['arguments'])['questions']
             assert question['header']=='项目授权' and str(folder) in question['question']
-            option, = [o['label'] for o in question['options'] if o['label'].startswith('只读·')]
+            assert [o['label'] for o in question['options']] == ['仅对话','只读','跟随 Claude Code']
+            mode = '只读' if text == FIRST else '跟随 Claude Code'
+            target = folder/'fixture.txt'
+            assert not target.exists()
             body['messages'].extend([dict(role='assistant',tool_calls=[card]),
-                dict(role='tool',tool_call_id=card['id'],content=' · '+question['question']+' → '+option)])
+                dict(role='tool',tool_call_id=card['id'],content=' · '+question['question']+' → '+mode)])
             result,card = send(headers,body)
             assert not card and expected in result, result
             assert launched[before:]==[folder], launched[before:]
             assert bridge.states[sid].session
+            assert bridge.states[sid].mode == mode
             session_ids.add(bridge.states[sid].session)
             before = len(launched)
-        assert len(session_ids)==2
-        print('OK: separate WorkBuddy tasks, approval before CLI spawn, exact working directories and separate sessions')
+            if text == ALLOW_CASE:
+                assert target.read_text(encoding='utf-8').strip() == 'fixture data'
+                print('OK: CLI preauthorized Write completed without another WorkBuddy card')
+            elif text == SECOND:
+                assert not target.exists()
+                rid = uuid4().hex
+                headers['x-conversation-request-id'] = rid
+                record['providerData']['conversationRequestId'] = rid
+                with log.open('ab') as history:
+                    history.write(json.dumps(record).encode()+b'\n')
+                body['messages'] = [body['messages'][0],dict(role='user',content=WRITE_CASE)]
+                preview,card = send(headers,body)
+                assert card and target.name in preview, preview
+                assert launched[before:]==[folder] and not target.exists()
+                question, = json.loads(card['function']['arguments'])['questions']
+                assert question['header']=='修改审批', question
+                assert [o['label'] for o in question['options']] == ['拒绝','仅允许本次','拒绝并反馈']
+                body['messages'].extend([dict(role='assistant',tool_calls=[card]),
+                    dict(role='tool',tool_call_id=card['id'],content=' · '+question['question']+' → 拒绝')])
+                result,card = send(headers,body)
+                assert not card and '拒绝' in result, result
+                assert not target.exists()
+                print('OK: CLI requested Write approval, refusal left no file')
+        assert len(session_ids)==len(cases)
+        if not preauthorized:
+            print('OK: separate WorkBuddy tasks, approval before CLI spawn, exact working directories and separate sessions')
 
 
 def exercise(root, exe, url, requests):
@@ -153,6 +200,7 @@ def exercise(root, exe, url, requests):
     cfg.mkdir(mode=0o700)
     settings = cfg/'settings.json'
     cfg_fields = dict(env=dict(ANTHROPIC_API_KEY='local-fixture', ANTHROPIC_BASE_URL=url))
+    cfg_fields['permissions'] = dict(allow=['Bash','Read'])
     if '--env-settings' in sys.argv:
         cfg_fields['env']['ANTHROPIC_MODEL'] = MODEL
     else:
@@ -183,12 +231,13 @@ def exercise(root, exe, url, requests):
         if expected:
             assert version.split()[0] == expected, version
         calls, launched = [], []
+        active_cfg = cfg
         def checked(args, **options):
             child = options['env']
             assert args[:len(winproc.claude_command(exe))] == winproc.claude_command(exe)
             assert Path(options['cwd']).is_relative_to(root)
             assert Path(child['HOME']).is_relative_to(root)
-            assert Path(child['CLAUDE_CONFIG_DIR']) == cfg
+            assert Path(child['CLAUDE_CONFIG_DIR']) == active_cfg
             assert child['ANTHROPIC_BASE_URL'] == 'http://127.0.0.1:1'
             assert child['ANTHROPIC_API_KEY'] == 'invalid-fixture'
             assert child['CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC'] == '1'
@@ -196,6 +245,11 @@ def exercise(root, exe, url, requests):
             assert all('qwen' not in arg.lower() for arg in args)
             assert '--strict-mcp-config' in args
             assert args[args.index('--setting-sources')+1] == 'user'
+            if Path(options['cwd']).name in WRITE_DIRS.values():
+                assert '--permission-mode' not in args
+                if '--settings' in args:
+                    overrides = json.loads(args[args.index('--settings')+1])
+                    assert not overrides.get('permissions',{}).get('ask')
             calls.append('--resume' in args)
             launched.append(Path(options['cwd']))
             return real_spawn(args, **options)
@@ -240,6 +294,17 @@ def exercise(root, exe, url, requests):
                 first_request = len(requests)
                 workspaces(engine, bridge, home, launched)
                 assert any(a==ANSWER2 and not prior for m,a,streamed,prior,key in requests[first_request:])
+                # Use an independent CLI profile so neither case can inherit
+                # permission decisions from an earlier conversation.
+                active_cfg = home/'allow-write'
+                active_cfg.mkdir(mode=0o700)
+                allowed = active_cfg/'settings.json'
+                profile = dict(cfg_fields,permissions=dict(allow=['Bash','Read','Write']))
+                allowed.write_text(json.dumps(profile))
+                initial = allowed.read_bytes()
+                with patch.dict(os.environ, {'CLAUDE_CONFIG_DIR':str(active_cfg)}):
+                    workspaces(engine, bridge, home, launched, preauthorized=True)
+                assert allowed.read_bytes() == initial
                 assert settings.read_bytes() == original
             finally:
                 print('Loopback requests:',len(requests),flush=True)
@@ -256,6 +321,7 @@ def main():
     assert exe and Path(exe).is_absolute()
     with ThreadingHTTPServer(('127.0.0.1',0), Api) as server, tempfile.TemporaryDirectory() as tmp:
         server.requests = []
+        server.documents = Path(tmp).resolve()/'home/Documents'
         worker = threading.Thread(target=server.serve_forever, daemon=True)
         worker.start()
         try:

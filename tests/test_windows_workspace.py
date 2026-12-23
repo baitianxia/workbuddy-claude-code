@@ -1,4 +1,5 @@
 """Windows WorkBuddy task directory evidence. Only disposable local fixtures."""
+from copy import deepcopy
 from hashlib import sha256
 import json
 import os
@@ -160,7 +161,7 @@ class Workspace(unittest.TestCase):
             self.peer='unverified'
             self.assertEqual(self.check(),(False,None))
 
-    def test_main_chat_isolates_tasks_and_rechecks_approval(self):
+    def chat_fixture(self):
         # Native paths/ACL checks on Windows. On Unix substitute only the
         # Windows-to-local path mapping and desktop process attestation.
         for name,value in (('_WIN_ORIGIN',True), ('REAL_HOME', self.home),
@@ -184,18 +185,25 @@ class Workspace(unittest.TestCase):
         bridge = engine.One(str(runtime), 'unavailable', None, model=engine.CLI)
         self.addCleanup(bridge.close)
         self.enterContext(patch.object(engine.winproc,'spawn',side_effect=AssertionError('unexpected CLI')))
-        def send(sid, rid, folder, card=None):
+        def send(sid, rid, folder, card=None, *, text='连接项目', selected='只读', structured=None):
             headers = {'x-conversation-id':sid,'x-conversation-request-id':rid,'x-agent-type':'main'}
-            body = request(folder)
+            body = request(folder,text)
             if card:
-                question = json.loads(card['function']['arguments'])['questions'][0]
-                (selected,) = [v['label'] for v in question['options'] if v['label'].startswith('只读·')]
+                card = deepcopy(card)
+                args = json.loads(card['function']['arguments'])
+                question = args['questions'][0]
+                if structured is not None:
+                    args['answers'] = {question['question']:structured}
+                    card['function']['arguments'] = json.dumps(args,ensure_ascii=False)
                 body['messages'].extend([dict(role='assistant',tool_calls=[card]),
                     dict(role='tool',tool_call_id=card['id'],content=' · '+question['question']+' → '+selected)])
             channel = engine.Output(self.handler,False)
             channel.check=lambda:None
             return bridge.dispatch(headers,body,channel)
+        return bridge, paths, send
 
+    def test_main_chat_isolates_tasks_and_rechecks_approval(self):
+        bridge, paths, send = self.chat_fixture()
         second = str(uuid4())
         (self.sessions/second).mkdir()
         self.tree(paths[0])
@@ -207,9 +215,15 @@ class Workspace(unittest.TestCase):
             self.assertTrue(card,text)
             question = json.loads(card['function']['arguments'])['questions'][0]
             self.assertEqual(question['header'],'项目授权')
+            self.assertEqual([o['label'] for o in question['options']],['仅对话','只读','跟随 Claude Code'])
+            self.assertNotIn(card['id'],question['question'])
             self.assertIn(args[2],question['question'])
             self.assertIsNone(bridge.states[args[0]].origin)
             cards.append(card)
+        self.assertNotEqual(cards[0]['id'],cards[1]['id'])
+        with self.assertRaises(engine.Blocked):
+            send(*requests[1],cards[0])
+        self.assertIsNone(bridge.states[second].origin)
         send(*requests[0],cards[0])
         self.assertEqual(str(bridge.states[self.sid].origin),paths[0])
         self.assertEqual(bridge.states[self.sid].mode,'只读')
@@ -217,3 +231,87 @@ class Workspace(unittest.TestCase):
         with self.assertRaises(engine.Blocked):
             send(*requests[1],cards[1])
         self.assertIsNone(bridge.states[second].origin)
+
+    def test_plain_user_message_cannot_grant_but_matching_tool_answer_can(self):
+        bridge, paths, send = self.chat_fixture()
+        args = self.sid,self.rid,paths[0]
+        self.tree(paths[0])
+        _,card = send(*args)
+        other = uuid4().hex
+        self.record(paths[0],rid=other)
+        for text in ('只读','跟随 Claude Code','仅允许本次'):
+            with self.subTest(text=text),self.assertRaises(engine.Blocked):
+                send(self.sid,other,paths[0],text=text)
+        state = bridge.states[self.sid]
+        self.assertIsNone(state.origin)
+        self.assertTrue(state.current.waiting())
+        send(*args,card,selected='跟随 Claude Code',structured='跟随 Claude Code')
+        self.assertEqual(state.mode,'跟随 Claude Code')
+
+    def test_expired_card_cannot_grant(self):
+        bridge, paths, send = self.chat_fixture()
+        args = self.sid,self.rid,paths[0]
+        self.tree(paths[0])
+        _,card = send(*args)
+        state = bridge.states[self.sid]
+        state.current.until = 0
+        with self.assertRaises(engine.Blocked):
+            send(*args,card)
+        self.assertIsNone(state.origin)
+
+    def test_cancelled_card_cannot_grant_or_be_reused_on_same_project(self):
+        bridge, paths, send = self.chat_fixture()
+        args = self.sid,self.rid,paths[0]
+        self.tree(paths[0])
+        _,old = send(*args)
+        other = uuid4().hex
+        self.record(paths[0],rid=other)
+        send(self.sid,other,paths[0],text='取消审批')
+        with self.assertRaises(engine.Blocked):
+            send(*args,old)
+        fresh = self.sid,uuid4().hex,paths[0]
+        self.tree(paths[0],rid=fresh[1])
+        _,new = send(*fresh)
+        self.assertNotEqual(old['id'],new['id'])
+        with self.assertRaises(engine.Blocked):
+            send(*fresh,old)
+        self.assertIsNone(bridge.states[self.sid].origin)
+        send(*fresh,new)
+        self.assertEqual(bridge.states[self.sid].mode,'只读')
+
+    def test_approval_is_bound_to_action_and_consumer_even_with_identical_labels(self):
+        bridge, paths, send = self.chat_fixture()
+        executed = []
+        def operation(turn):
+            if turn.approval('命令审批','运行样例命令？'):
+                executed.append(turn.rid)
+        self.enterContext(patch.object(engine.Turn,'execute',operation))
+        def propose():
+            args = self.sid,uuid4().hex,paths[0]
+            self.tree(paths[0],rid=args[1])
+            text,card = send(*args)
+            self.assertTrue(card,text)
+            question = json.loads(card['function']['arguments'])['questions'][0]
+            self.assertEqual([o['label'] for o in question['options']],['拒绝','仅允许本次'])
+            return args,card
+        args,first = propose()
+        send(*args,first,selected='仅允许本次')
+        # A retry can receive the cached result but must not repeat the action.
+        send(*args,first,selected='仅允许本次')
+        self.assertEqual(executed,[args[1]])
+        other,current = propose()
+        self.assertNotEqual(first['id'],current['id'])
+        with self.assertRaises(engine.Blocked):
+            send(*other,first,selected='仅允许本次')
+        changed = deepcopy(current)
+        data = json.loads(changed['function']['arguments'])
+        data['questions'][0]['question'] = '运行另一条命令？'
+        changed['function']['arguments'] = json.dumps(data,ensure_ascii=False)
+        send(*other,changed,selected='仅允许本次',structured='仅允许本次')
+        self.assertEqual(executed,[args[1]])
+        other,current = propose()
+        send(*other,current,selected='拒绝',structured='仅允许本次')
+        self.assertEqual(executed,[args[1]])
+        other,current = propose()
+        send(*other,current,selected='仅允许本次',structured='仅允许本次')
+        self.assertEqual(executed,[args[1],other[1]])

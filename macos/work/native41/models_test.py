@@ -1,5 +1,5 @@
 """Task-level model choices, real local CLI /context and simulated Ollama metadata."""
-import sys,json,re,unittest
+import sys,json,unittest
 from types import SimpleNamespace
 from pathlib import Path
 from unittest.mock import patch
@@ -43,9 +43,7 @@ class Models(unittest.TestCase):
     def test_list_card_and_dedup(self):
         _,q=self.send('切换模型')
         rows=http.question(q)['options']
-        self.assertEqual(rows[0]['label'],'拒绝')
-        self.assertRegex(rows[1]['label'],r'^14B·[A-F0-9]{6}$')
-        self.assertRegex(rows[2]['label'],r'^7B·[A-F0-9]{6}$')
+        self.assertEqual([row['label'] for row in rows],['拒绝','14B','7B'])
         self.assertIn(SMALL,self.answer(q,'7B')[0])
         self.assertEqual(self.current(),SMALL)
         self.answer(q,'7B')
@@ -60,13 +58,16 @@ class Models(unittest.TestCase):
             self.assertEqual(self.current(),BASE)
             self.assertFalse(self.requests)
     def test_old_card_cannot_switch(self):
-        _,q=self.send('切换模型')
-        old=http.clicked_label(q,'7B')
-        self.answer(q,'拒绝')
-        for bad in ('7B',old):
-            _,q=self.send('切换模型')
-            self.f.exchange(self.s,self.r,card=q,choice=bad,literal=True)
-            self.assertEqual(self.current(),BASE)
+        _,old=self.send('切换模型')
+        self.answer(old,'拒绝')
+        _,fresh=self.send('切换模型')
+        self.assertNotEqual(old['id'],fresh['id'])
+        self.assertEqual(http.question(old),http.question(fresh))
+        self.answer(old,'7B')
+        self.assertTrue(self.state().current.waiting())
+        self.assertEqual(self.current(),BASE)
+        self.answer(fresh,'7B·AB12CD')
+        self.assertEqual(self.current(),BASE)
         self.assertFalse(self.requests)
     def test_real_cli_resume_and_restore(self):
         self.assertIn(BASE,self.send('/context')[0])

@@ -1,5 +1,4 @@
 """Exercise the 2.1.77 permission protocol without starting an installed CLI."""
-from copy import deepcopy
 import json
 from pathlib import Path
 import sys
@@ -16,7 +15,7 @@ sys.path.pop(0)
 
 class CLICompatibility(unittest.TestCase):
     def launch(self, version='2.1.77', planning=False):
-        state = SimpleNamespace(base=APP, origin=APP, mode='逐次审批', planning=planning,
+        state = SimpleNamespace(base=APP, origin=APP, mode='跟随 Claude Code', planning=planning,
                                 session=None, legacy_sessions=[])
         turn = SimpleNamespace(st=state, rid='fixture', check=lambda: None,
                                bridge=SimpleNamespace(claude='claude.exe', model=engine.CLI, port=None))
@@ -28,17 +27,10 @@ class CLICompatibility(unittest.TestCase):
         job.argv = spawn.call_args.args[0]
         return job
 
-    def handshake(self, job, init=None, effective=None):
-        if init is None:
-            init = {'pid': 123}
-        if effective is None:
-            effective = deepcopy(job.settings)
-        job.rpc = Mock(side_effect=[init, {'effective': effective}])
+    def handshake(self, job, init=None):
+        job.rpc = Mock(return_value={'pid':123} if init is None else init)
         job.handshake()
-        self.assertEqual([call.args[0] for call in job.rpc.call_args_list],
-                         ['initialize', 'get_settings'])
-        hooks = job.rpc.call_args_list[0].kwargs['hooks']
-        self.assertEqual(hooks['PreToolUse'][0]['hookCallbackIds'], ['wb-permissions'])
+        job.rpc.assert_called_once_with('initialize', sdkMcpServers=[])
 
     def event(self, job, **changes):
         item = dict(type='system', subtype='init', session_id=str(uuid4()), cwd=str(APP),
@@ -56,11 +48,12 @@ class CLICompatibility(unittest.TestCase):
                     self.assertNotIn(flag, argv)
                 self.assertIn('--strict-mcp-config', argv)
                 self.assertEqual(argv[argv.index('--permission-prompt-tool') + 1], 'stdio')
-                self.assertEqual(argv[argv.index('--permission-mode') + 1],
-                                 'plan' if planning else 'default')
+                if planning:
+                    self.assertEqual(argv[argv.index('--permission-mode') + 1], 'plan')
+                else:
+                    self.assertNotIn('--permission-mode', argv)
                 settings = json.loads(argv[argv.index('--settings') + 1])
-                self.assertIs(settings['disableAllHooks'], True)
-                self.assertEqual(set(settings['permissions']['ask']), job.tools)
+                self.assertEqual(settings, {'disableAllHooks':True})
                 self.assertIn('Read', job.tools)
                 self.assertEqual('Write' in job.tools, not planning)
                 self.assertNotIn('Agent', job.tools)
@@ -70,47 +63,50 @@ class CLICompatibility(unittest.TestCase):
                 self.assertEqual(job.st.legacy_sessions, [event['session_id']])
                 self.assertEqual(job.st.session, event['session_id'])
 
-    def test_legacy_missing_or_overridden_tool_permissions(self):
-        job = self.launch()
-        for field, value in [('ask', []), ('ask', ['Read']), ('ask', 'Write'),
-                             ('allow', ['Write']), ('allow', ['Bash(*)'])]:
-            with self.subTest(field=field, value=value), self.assertRaises(engine.Blocked):
-                effective = deepcopy(job.settings)
-                effective['permissions'][field] = value
-                self.handshake(job, effective=effective)
-        with self.assertRaises(engine.Blocked):
-            self.handshake(job, effective={'disableAllHooks': True})
+    def test_native_permissions_are_not_overridden_or_queried(self):
+        for version in ('2.1.77','2.1.278'):
+            for mode in ('default','acceptEdits','plan','auto','dontAsk'):
+                with self.subTest(version=version, mode=mode):
+                    job = self.launch(version)
+                    self.assertNotIn('--permission-prompts',job.argv)
+                    self.assertNotIn('--permission-mode',job.argv)
+                    self.assertNotIn('permissions',job.settings)
+                    self.handshake(job, {'pid':123, 'current_permission_mode':mode})
+                    job.initialize(self.event(job,claude_code_version=version,permissionMode=mode))
+                    self.assertTrue(job.st.session)
 
-    def test_legacy_every_enabled_tool_must_prompt_even_if_echoed_by_cli(self):
-        job = self.launch()
-        job.ask.remove('Write')
-        with self.assertRaises(engine.Blocked):
-            self.handshake(job)
+    def test_explicit_plan_is_read_only_and_incompatible_mode_stops(self):
+        for version in ('2.1.77','2.1.278'):
+            job = self.launch(version,planning=True)
+            self.assertFalse({'Write','Edit','Bash'} & job.tools)
+            with self.assertRaises(engine.Blocked):
+                self.handshake(job, {'pid':123,'current_permission_mode':'acceptEdits'})
+            with self.assertRaises(engine.Blocked):
+                job.initialize(self.event(job,permissionMode='default'))
 
-    def test_legacy_hook_policy_must_be_acknowledged(self):
-        job = self.launch()
-        for value in (False, None, 1, 'true'):
-            with self.subTest(value=value), self.assertRaises(engine.Blocked):
-                effective = deepcopy(job.settings)
-                if value is None:
-                    del effective['disableAllHooks']
-                else:
-                    effective['disableAllHooks'] = value
-                self.handshake(job, effective=effective)
+    def test_older_project_grant_cannot_enable_automatic_writes(self):
+        state = self.launch().st
+        state.mode = '未连接'
+        state.origin = None
+        engine.State.restore(state, None, dict(v=2,mode='逐次审批',cli=str(uuid4())))
+        self.assertEqual(state.mode,'未连接')
+        self.assertIsNone(state.origin)
+        self.assertIsNone(state.session)
 
-    def test_legacy_conflicting_initialize_response_is_blocked(self):
+    def test_native_read_request_is_never_auto_approved(self):
         job = self.launch()
-        for init in ({}, {'pid': 123, 'hooks_applied': False},
-                     {'pid': 123, 'current_permission_mode': 'plan'},
-                     {'pid': 123, 'current_permission_mode': 'bypassPermissions'}):
-            with self.subTest(init=init), self.assertRaises(engine.Blocked):
-                self.handshake(job, init)
+        job.turn.desktop_proof = True
+        job.turn.emit = Mock()
+        job.turn.approval = Mock(return_value=False)
+        with patch.object(engine, '_scope', return_value=APP), patch.object(engine,'_target_stamp'):
+            self.assertIsNone(job._grant('Read',{'file_path':'sample.txt'}))
+        job.turn.approval.assert_called_once()
+        self.assertEqual(job.turn.approval.call_args.args[0],'读取审批')
 
     def test_invalid_session_never_updates_legacy_history(self):
         job = self.launch()
         self.handshake(job)
-        for change in ({'permissionMode': 'manual'}, {'permissionMode': 'bypassPermissions'},
-                       {'permissionMode': 'plan'}, {'claude_code_version': '2.1.78'},
+        for change in ({'permissionMode': 'bypassPermissions'}, {'permissionMode': None}, {'claude_code_version': '2.1.78'},
                        {'claude_code_version': None}, {'tools': ['Agent']},
                        {'mcp_servers': [{'name': 'extra', 'status': 'connected'}]}):
             with self.subTest(change=change), self.assertRaises(engine.Blocked):
@@ -118,19 +114,11 @@ class CLICompatibility(unittest.TestCase):
             self.assertEqual(job.st.legacy_sessions, [])
             self.assertIsNone(job.st.session)
 
-    def test_only_exact_legacy_version_may_omit_modern_proofs(self):
+    def test_modern_cli_needs_no_permission_overrides(self):
         for version in ('2.1.76', '2.1.78', '2.1.278'):
             with self.subTest(version=version):
                 job = self.launch(version)
                 self.assertIn('--safe-mode', job.argv)
-                self.assertIn('--permission-prompts', job.argv)
-                self.assertEqual(job.argv[job.argv.index('--permission-mode') + 1], 'manual')
-                verified = dict(pid=123, hooks_applied=True, current_permission_mode='manual')
-                for init in ({'pid': 123}, {'pid': 123, 'hooks_applied': True},
-                             dict(verified, hooks_applied=False),
-                             dict(verified, current_permission_mode='bypassPermissions')):
-                    with self.subTest(init=init), self.assertRaises(engine.Blocked):
-                        self.handshake(job, init)
-                with self.assertRaises(engine.Blocked):
-                    self.handshake(job, verified, dict(job.settings, disableAllHooks=True))
-                self.handshake(job, verified)
+                self.assertNotIn('--settings', job.argv)
+                self.assertEqual(job.argv[job.argv.index('--permission-prompt-tool') + 1], 'stdio')
+                self.handshake(job, dict(pid=123, current_permission_mode='default'))

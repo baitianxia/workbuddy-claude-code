@@ -30,7 +30,7 @@ class Integration(unittest.TestCase):
         self.b.store=self.store
         self.sid=str(uuid.uuid4())
         self.s=self.store.state(self.b,self.sid,str(self.folder))
-        self.s.mode='逐次审批'
+        self.s.mode='跟随 Claude Code'
         self.s.origin=self.folder
         self.s.pin=m._identity(self.folder)
     def start(self,prompt='/context',extra=None):

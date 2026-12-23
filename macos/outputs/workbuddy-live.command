@@ -399,7 +399,7 @@ def chosen(pending,body):
             return options[0] if len(options)==1 else None
         label=args['answers'][prompt]
         if args['answers']!={prompt:label} or label not in [o['label'] for o in expected[0]['options']]:return None
-        if answer['content'].strip() not in (f'· {prompt} → {label}', f'{prompt} → {label}'):return None
+        if answer['content'] not in (f' · {prompt} → {label}', f'· {prompt} → {label}', f'{prompt} → {label}'):return None
         return label
     except (Blocked,TypeError,KeyError,ValueError,AttributeError,IndexError,RecursionError):return None
 
@@ -429,7 +429,7 @@ def _live_log(b,event,**data):
 
 REAL_HOME=Path.home()
 REAL_PROOF_ROOT=REAL_HOME/'.workbuddy/file-tree-manifests'
-_REAL_MODE=('仅对话','只读','逐次审批')
+_REAL_MODE=('仅对话','只读','跟随 Claude Code')
 _REAL_MARKERS=('.git','pyproject.toml','go.mod','Cargo.toml','package.json','pom.xml','build.gradle','build.gradle.kts','requirements.txt','Package.swift','CMakeLists.txt','setup.py','Makefile','composer.json','Gemfile','deno.json','pubspec.yaml','settings.gradle','tsconfig.json')
 
 def _real_read_record(p,limit):
@@ -552,7 +552,7 @@ def _real_desktop(sid,rid,meta,out,b):
         _live_log(b,'desktop_origin',client=client,reason=type(error).__name__)
         return False
 
-VERSION='WB-LIVE-41'
+VERSION='WB-LIVE-42'
 def digest(s):return hashlib.sha256(s.encode()).hexdigest()
 
 def live_tree(project):
@@ -573,7 +573,7 @@ def _identity(p):
     return f'{st.st_dev}.{st.st_ino}'
 
 def _real_active(s):
-    return s.origin is not None and s.mode in ('只读','逐次审批')
+    return s.origin is not None and s.mode in ('只读','跟随 Claude Code')
 
 def _scope(s,b):
     if not _real_active(s):return s.workspace
@@ -617,8 +617,11 @@ class State:
             # Never promote historical snapshot grants or resume their transcript in a real cwd.
             return
         mode=obj['mode']
-        if mode not in ('未连接','仅对话','只读','逐次审批') or type(obj['planning']) is not bool:raise ValueError
-        if mode in ('只读','逐次审批'):
+        # The old selection required a prompt on every write. Ask again
+        # before switching a project to the user's native permission rules.
+        if mode=='逐次审批':return
+        if mode not in ('未连接','仅对话','只读','跟随 Claude Code') or type(obj['planning']) is not bool:raise ValueError
+        if mode in ('只读','跟随 Claude Code'):
             root=_real_root(self.meta,b)
             if not root or _identity(root)!=obj['pin']:
                 self.detach('未连接')
@@ -637,7 +640,7 @@ class State:
         self.planning=obj['planning']
         self.session=obj['cli']
         # Extension startup always requires a new approval.
-        self.extensions=obj.get('extensions') is True and mode=='逐次审批'
+        self.extensions=obj.get('extensions') is True and mode=='跟随 Claude Code'
         self.config_ref=obj.get('config_ref') if _real_active(self) else None
         if not AcceptanceStore._valid_session(self.session):raise ValueError
 
@@ -1103,9 +1106,8 @@ def extension_launch(home,stamp):
             args+=['--agents',json.dumps(agents,ensure_ascii=False)]
             tools.append('Agent')
         if servers:args+=['--mcp-config',json.dumps(dict(mcpServers=servers),ensure_ascii=False)]
-        ask=[*tools]+(['Task'] if agents else [])+['mcp__'+n+'__*' for n in servers]
         _x_check(extension_plan(home).stamp==stamp,'扩展定义已变化，请重新确认。')
-        yield SimpleNamespace(**vars(plan),args=args,tools=tools,ask=ask)
+        yield SimpleNamespace(**vars(plan),args=args,tools=tools)
 
 
 # Presentation only. The native CLI owns execution and the host owns consent.
@@ -1966,37 +1968,29 @@ _ADVICE={
 }
 
 
-# WorkBuddy can encode typed text and a button click identically. Keep the
-# only grant-bearing labels specific to this delivery. This reduces accidental
-# approval. It cannot attest to a physical click on this client.
-def _grant_options(title,summary,options):
+# Only the matching tool result may authorize a grant. WorkBuddy can encode
+# typing the exact label in a card identically to picking that option.
+def _grant_labels(title,options):
     names={label for label,_ in options}
     if title in ('项目授权','工具模式'):
-        guarded={'只读','逐次审批'} & names
+        guarded={'只读','跟随 Claude Code'} & names
     elif title=='切换模型' and NO in names and YES not in names:
         guarded=names & set(_MODELS41)
     elif NO in names and YES in names and title!='Claude 提问':
         guarded={YES}
     else:
-        guarded=set()
-    if not guarded:return summary,options,{}
-    stamp=secrets.token_hex(3).upper()
-    encoded={label:label+'·'+stamp for label in guarded}
-    wire=[(encoded.get(label,label),desc) for label,desc in options]
-    if len({k for k,_ in wire})!=len(wire):raise Blocked('审批选项冲突，已停止。')
-    summary+=' 授权请点带编号的选项。手填完整选项和编号也视为授权。'
-    return summary,wire,{v:k for k,v in encoded.items()}
+        return frozenset()
+    if len(names)!=len(options):raise Blocked('审批选项冲突，已停止。')
+    return frozenset(guarded)
 
 def _grant_reply(turn,choice,grants):
+    # A separate feedback message or obsolete numbered label is never a grant.
     if not grants:return choice
-    if type(choice) is str and choice in grants:
-        return grants[choice]
-    # Never translate free-form feedback into a positive permission. A
-    # stale or unnumbered approval is a denial, not an instruction to retry.
+    if type(choice) is str and choice in grants:return choice
     label=choice.text if isinstance(choice,_Answer) else choice
     if label is None or (type(label) is str and any(
-            label==k or label.startswith(k+'·') for k in grants.values())):
-        turn.emit('\n没有收到本卡带编号的授权选项，未授权。\n')
+            label==k or label.startswith(k+'·') for k in grants)):
+        turn.emit('\n未收到当前卡片的有效选择，未授权。\n')
         return None
     return choice
 
@@ -2294,20 +2288,24 @@ def _cfg_active(st):
     _cfg_require(pref['stamp']==stamp,_CFG_CHANGED)
     return values
 
-def config_apply(st,tools=(),extra=None):
+def config_apply(st,repair_tools=()):
     try:
         result=_cfg_active(st)
-        perms=result.setdefault('permissions',{})
-        perms['ask']=sorted(set(tools)|set(extra.ask if extra else ())|set(perms.get('ask',())))
+        # Only the explicitly requested repair workflow tracks individual
+        # tool results. Normal turns inherit Claude Code's permission rules.
+        if repair_tools:
+            perms=result.setdefault('permissions',{})
+            perms['ask']=sorted(set(repair_tools)|set(perms.get('ask',())))
         return result
     except (ValueError,TypeError,OSError,AttributeError,KeyError,RuntimeError,RecursionError):
         raise Blocked(_CFG_ERR) from None
 
 def config_verify(settings,effective):
-    _cfg_require(type(effective) is dict and type(effective.get('permissions')) is dict)
+    _cfg_require(type(effective) is dict)
     for k,v in settings.items():
         if k=='permissions':
             for name,rules in v.items():
+                _cfg_require(type(effective.get(k)) is dict)
                 actual=effective[k].get(name,[])
                 _cfg_require(type(actual) is list and all(rule in actual for rule in rules),
                              'Claude Code 未确认继承的权限限制，未发送用户消息。')
@@ -2315,18 +2313,13 @@ def config_verify(settings,effective):
             _cfg_require(effective.get(k)==v and type(effective.get(k)) is type(v),
                          '本机 CLI 未确认继承的偏好，未发送用户消息。请发送「重置配置」。')
 
-def config_read(st,turn,name,data):
-    # Do not try to emulate Claude's path glob grammar. A rule applying to a
-    # read tool upgrades every call of that tool to an explicit prompt.
-    if getattr(st,'config_ref',None) is None:return True
-    rules=_cfg_active(st).get('permissions',{}).get('ask',[])
-    if not any(r.partition('(')[0]==name for r in rules):return True
+def confirm_read(turn,name,data):
+    # Reaching this function means Claude Code is requesting a decision.
     raw=json.dumps(data,ensure_ascii=False,indent=2)
     _cfg_require(len(raw)<=4000,'读取参数过长，未放行。')
-    turn.emit('**配置要求核对读取**'+_literal(raw))
-    if not turn.approval('读取审批','按已选配置，仅本次允许 '+name+' 读取项目内容吗？'):return False
+    turn.emit('**Claude Code 请求读取**'+_literal(raw))
+    if not turn.approval('读取审批','仅本次允许 '+name+' 读取项目内容吗？'):return False
     turn.check()
-    _cfg_active(st)
     return time.monotonic()<turn.until
 
 def _cfg_skill(st,src,name):
@@ -2359,7 +2352,7 @@ def _cfg_menu(turn,src):
 
 def config_extra(turn,stack,extra):
     st=turn.st
-    if not getattr(st,'config_ref',None) or st.mode!='逐次审批' or st.planning:return extra
+    if not getattr(st,'config_ref',None) or st.mode!='跟随 Claude Code' or st.planning:return extra
     try:
         skill=_cfg_ref(st).get('skill')
         if not skill:return extra
@@ -2379,10 +2372,9 @@ def config_extra(turn,stack,extra):
         meta.mkdir(mode=0o700)
         (meta/'plugin.json').write_text('{"name":"wb-imported","version":"1.0.0"}',encoding='utf-8')
         (folder/'SKILL.md').write_text(body,encoding='utf-8')
-        info=dict(vars(extra)) if extra else dict(args=[],tools=[],ask=[],servers=(),skills=(),agents=())
+        info=dict(vars(extra)) if extra else dict(args=[],tools=[],servers=(),skills=(),agents=())
         info['args']=[*info['args'],'--plugin-dir',str(plugin)]
         info['tools']=list(dict.fromkeys([*info['tools'],'Skill']))
-        info['ask']=list(dict.fromkeys([*info['ask'],'Skill']))
         info['skills']=tuple(info['skills'])+(ns,)
         return SimpleNamespace(**info)
     except (ValueError,TypeError,OSError,AttributeError,KeyError,RuntimeError,RecursionError):
@@ -2430,7 +2422,7 @@ def config_action(turn,msg):
             st.inventory={}
             return '已停用导入技能。原始文件保持不变。'
         if msg.startswith('导入技能'):
-            if st.mode!='逐次审批' or st.planning:return '导入技能须先退出计划模式，选择逐次审批。'
+            if st.mode!='跟随 Claude Code' or st.planning:return '导入技能须先退出计划模式，选择「跟随 Claude Code」。'
             mode=turn.request('选择来源','仅列出选定目录的技能名称，读取指定的 SKILL.md。',[
                 ('用户技能','~/.claude/skills'),('项目技能','当前项目 .claude/skills'),('取消','不读取。')])
             src={'用户技能':'user','项目技能':'project'}.get(mode)
@@ -2853,7 +2845,7 @@ def _inbox(b,st):
 
 def _background_begin(t,match):
     if not t.desktop_proof or not _real_active(t.st):
-        raise Blocked('请先发送「连接项目」，选择只读或逐次审批后再启动后台任务。')
+        raise Blocked('请先发送「连接项目」，选择「只读」或「跟随 Claude Code」后再启动后台任务。')
     _scope(t.st,t.bridge)
     if not t.can_ask:raise Blocked('后台任务需要主聊天框的审批通道。')
     msg=match[1].strip()
@@ -2921,6 +2913,8 @@ def _task_progress(b,sid,rid,out,st):
         elif t.waiting():
             left=max(0,int(t.until-time.monotonic()))
             lines.append('等待'+t.card_title+'，剩余约 '+str(left)+' 秒。')
+            if not t.detached and getattr(t,'reply_kind','')=='feedback' and t.reply_key:
+                lines.append('如需拒绝并说明原因，可发送「反馈 '+t.reply_key+' 文字」。')
         elif not getattr(job,'session',None):lines.append('正在准备 Claude Code 会话。')
         else:
             ev=job.ev
@@ -3308,7 +3302,7 @@ def _fp_finish(job):
         s=job.st
         _fp_assert(job._receipt_success and not job.stopped and not job._fp_pending
                    and not job.additions.seq and not job.turn.refused and not job.turn.cancel.is_set()
-                   and job.session==s.session and job.folder==_scope(s,job.b) and s.mode=='逐次审批'
+                   and job.session==s.session and job.folder==_scope(s,job.b) and s.mode=='跟随 Claude Code'
                    and not s.planning and len(job._fp_batch)<=16
                    and job.ev.uses.keys()==job.ev.results.keys() and all(job.ev.results.values())
                    and not set(job.ev.uses.values())-_FP_READONLY-{'Edit','Write'})
@@ -3385,7 +3379,7 @@ def _fp_snapshot(t,scope,uid):
 def _fp_plan(t,scope,items,n):
     folder=scope[0]
     _fp_assert(_hist_scope(t)==scope and t.desktop_proof and _real_active(t.st)
-               and t.st.mode=='逐次审批' and not t.st.planning and not t.st.extensions
+               and t.st.mode=='跟随 Claude Code' and not t.st.planning and not t.st.extensions
                and t.can_ask and not t.refused and _fp_read(t.st)==items and t.st.session)
     requested=items[-n:]
     uid=requested[0]['uid']
@@ -3427,9 +3421,9 @@ def filepoint_action(turn,msg):
     match=re.fullmatch(r'回退文件(?:\s+(.*))?',msg,re.S)
     if not match:return None
     s,b=turn.st,turn.bridge
-    if (not turn.desktop_proof or not turn.can_ask or not _real_active(s) or s.mode!='逐次审批'
+    if (not turn.desktop_proof or not turn.can_ask or not _real_active(s) or s.mode!='跟随 Claude Code'
             or s.planning or s.extensions or getattr(turn,'background_prompt',None) is not None):
-        return '回退文件需要当前项目的前台逐次审批，请先退出计划模式和停用扩展。'
+        return '回退文件需要当前项目的「跟随 Claude Code」权限和前台交互，请先退出计划模式和停用扩展。'
     if match[1] is not None and not re.fullmatch('[1-9][0-9]?',match[1]):
         return '请发送「回退文件」或「回退文件 N」，N 表示最近的文件修改轮数。'
     n=int(match[1] or '1')
@@ -3623,15 +3617,15 @@ class Native:
         env.update(SHELL='/bin/bash',BASH_ENV='/dev/null',CLAUDE_CODE_DISABLE_AUTO_MEMORY='1',
                    CLAUDE_CODE_ATTRIBUTION_HEADER='0',CLAUDE_CODE_DISABLE_BACKGROUND_TASKS='1')
         env['CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING']='1'
-        self.settings=config_apply(self.st,self.tools,extra)
-        self.ask=self.settings['permissions']['ask']
+        self.settings=config_apply(self.st,self.tools if self.repair else ())
         opts=[self.b.claude,'--restricted','--strict-mcp-config','--setting-sources','',
               '--no-chrome','--model',self.model41,'--tools',','.join(sorted(self.tools)),
-              '--permission-mode','plan' if self.st.planning else 'manual',
-              '--permission-prompts','host','--permission-prompt-tool','stdio',
-              '--settings',json.dumps(self.settings),'--replay-user-messages',
+              '--permission-prompt-tool','stdio','--replay-user-messages',
               '--input-format','stream-json','--output-format','stream-json',
               '--verbose','--include-partial-messages']
+        if self.st.planning:opts+=['--permission-mode','plan']
+        elif self.repair:opts+=['--permission-mode','default']
+        if self.settings:opts+=['--settings',json.dumps(self.settings)]
         # WorkBuddy renders native tool calls, never simulated action text.
         if self.model41.startswith('qwen2.5:') and not getattr(turn,'history_source',None):
             opts+=['--append-system-prompt',
@@ -3731,7 +3725,7 @@ class Native:
             (self.extra and extension_mcp_tool(name,self.servers)))
 
     def _recheck_settings(self):
-        if getattr(self.st,'config_ref',None) is not None and config_apply(self.st,self.tools,self.extra)!=self.settings:
+        if getattr(self.st,'config_ref',None) is not None and config_apply(self.st,self.tools if self.repair else ())!=self.settings:
             raise Blocked(_CFG_CHANGED)
 
     def _grant(self,name,data):
@@ -3743,10 +3737,13 @@ class Native:
         if not _real_active(self.st) or not t.desktop_proof:return None
         if name in _READ:
             _target_stamp(folder,name,data)
-            if not config_read(self.st,t,name,data):return None
-            _target_stamp(folder,name,data)
+            # Only the isolated repair workflow without user rules tracks reads internally.
+            if not getattr(self,'repair',None) or getattr(self.st,'config_ref',None):
+                if not confirm_read(t,name,data):return None
+                self._recheck_settings()
+                _target_stamp(folder,name,data)
             return data
-        if self.st.mode!='逐次审批' or self.st.planning:return None
+        if self.st.mode!='跟随 Claude Code' or self.st.planning:return None
         pin=_target_stamp(folder,name,data) if name in _FILES else None
         if name=='Bash' and (not isinstance(data.get('command'),str) or not data['command'].strip() or
                               data.get('dangerouslyDisableSandbox') or data.get('run_in_background')):
@@ -3757,13 +3754,12 @@ class Native:
         if re.search(r'(?i)(?:-----BEGIN [A-Z ]*PRIVATE KEY-----|(?:authorization|x-api-key)\s*:\s*(?:bearer\s+)?[a-z0-9._+-]{10,}|(?:sk-|ghp_|github_pat_)[a-z0-9_-]{20,})',pretty):
             raise Blocked('工具参数含疑似凭据，已拒绝展示和执行。请改用本地凭据引用。')
         if len(pretty)>22000:raise Blocked('工具参数无法完整展示，未批准。请让 Claude Code 拆分请求。')
-        action=digest(name+'\n'+pretty)[:12]
         title=('修改审批' if name in _FILES else '命令审批' if name=='Bash' else
                '子代理审批' if name in ('Task','Agent') else 'Skill 审批' if name=='Skill' else
                'MCP 审批' if name.startswith('mcp__') else '工具审批')
         view,brief=approval_view(folder,name,data,pretty)
         if pin and _target_stamp(folder,name,data)!=pin:raise Blocked('审批预览生成期间文件发生变化。')
-        t.emit('**Claude Code 请求 '+_shapes(name)+'** · '+action+view)
+        t.emit('**Claude Code 请求 '+_shapes(name)+'**'+view)
         detail=('将在本机项目目录执行完整命令，可能写文件、联网或访问目录外。' if name=='Bash' else
                 '会调用本机扩展，可能访问文件或网络。' if name.startswith('mcp__') else
                 '将把上方请求交给网络工具，可能传出项目内容。' if name in ('WebFetch','WebSearch') else
@@ -3775,10 +3771,10 @@ class Native:
         t.in_review=not repair
         t.feedback=None
         try:
-            if not t.approval(title,detail+'仅允许这次 '+name+subject+'？请核对预览 '+action+'。'):return None
+            if not t.approval(title,detail+'仅允许这次 '+name+subject+'？请核对上方预览。'):return None
         finally:t.in_review=False
         t.check()
-        if time.monotonic()>=t.until or _scope(self.st,self.b)!=folder or self.st.mode!='逐次审批':
+        if time.monotonic()>=t.until or _scope(self.st,self.b)!=folder or self.st.mode!='跟随 Claude Code':
             raise Blocked('许可已失效。')
         self._recheck_settings()
         if pin and _target_stamp(folder,name,data)!=pin:raise Blocked('目标文件在审批期间发生变化，请重新确认。')
@@ -3790,13 +3786,6 @@ class Native:
         if type(r) is not dict or not isinstance(rid,str) or not rid or rid in self.ids:
             raise Blocked('CLI 工具请求编号无效或重复。')
         self.ids.add(rid)
-        if r.get('subtype')=='hook_callback' and r.get('callback_id')=='wb-permissions':
-            item=r.get('input',{})
-            # Also request a native permission check for calls from nested agents.
-            ok=(item.get('hook_event_name')=='PreToolUse' and self._accept(item.get('tool_name')))
-            self.reply(rid,dict(hookSpecificOutput=dict(hookEventName='PreToolUse',
-                permissionDecision='ask' if ok else 'deny',permissionDecisionReason='WorkBuddy project policy')))
-            return
         if r.get('subtype')!='can_use_tool':
             self.send(dict(type='control_response',response=dict(request_id=rid,subtype='error',error='Unsupported control request')))
             return
@@ -3870,16 +3859,13 @@ class Native:
             return r['response']
 
     def handshake(self):
-        init=self.rpc('initialize',hooks={'PreToolUse':[{'matcher':'','hookCallbackIds':['wb-permissions'],'timeout':240}]},sdkMcpServers=[])
+        init=self.rpc('initialize',sdkMcpServers=[])
         self._native_usage41=('session_state' in init and 'pid' in init and not getattr(self.turn,'history_source',None))
         mode=init.get('current_permission_mode')
-        if init.get('hooks_applied') is not True or mode not in (('plan',) if self.st.planning else ('manual','default')):
-            raise Blocked('本机 CLI 未启用所需权限模式。')
-        effective=self.rpc('get_settings').get('effective',{})
-        config_verify(self.settings,effective)
-        perms=effective.get('permissions',{})
-        if not set(self.ask).issubset(set(perms.get('ask',[]))) or perms.get('allow') or effective.get('disableAllHooks'):
-            raise Blocked('CLI 未确认逐次审批规则，未发送用户消息。')
+        if mode is not None and not self._mode_ok(mode):
+            raise Blocked('Claude Code 返回的权限模式与本次请求不符。')
+        if getattr(self,'repair',None) or getattr(self.st,'config_ref',None):
+            config_verify(self.settings,self.rpc('get_settings').get('effective',{}))
         if self.servers:
             start=time.monotonic()
             while True:
@@ -3889,10 +3875,15 @@ class Native:
                     raise Blocked('扩展服务尚未就绪，未提交任务。可发送「停用扩展」。')
                 time.sleep(.18)
 
+    def _mode_ok(self,mode):
+        if self.st.planning:return mode=='plan'
+        if getattr(self,'repair',None):return mode in ('default','manual')
+        return mode in ('default','manual','acceptEdits','auto','plan','dontAsk')
+
     def initialize(self,e):
         active=set(e.get('tools',[]))
         if ((self.session and self.session!=e.get('session_id')) or e.get('model')!=self.model41 or Path(e.get('cwd','')).resolve()!=self.folder
-            or e.get('permissionMode') not in (('plan',) if self.st.planning else ('manual','default'))
+            or not self._mode_ok(e.get('permissionMode'))
             or not e.get('session_id') or not AcceptanceStore._valid_session(e['session_id'])
             or (self.resume and (self.fork_id or self.resume)!=e['session_id'])):
             raise Blocked('Claude Code 的目录、会话、模式或本机模型不一致。')
@@ -3997,7 +3988,7 @@ class Native:
                 self.ev=NativeEvents(self.turn)
                 if follow:
                     self.turn.check()
-                    if _scope(self.st,self.b)!=self.folder or self.st.mode!='逐次审批' or self.st.planning:
+                    if _scope(self.st,self.b)!=self.folder or self.st.mode!='跟随 Claude Code' or self.st.planning:
                         raise Blocked('项目或权限已改变，未继续修复。')
                     self._recheck_settings()
                     self.send(dict(type='user',uuid=str(uuid.uuid4()),message=dict(role='user',content=follow),
@@ -4356,7 +4347,7 @@ def _a41_path(root,value,image):
 
 def _a41_scope(t):
     if not getattr(t,'desktop_proof',False) or not t.can_ask or not _real_active(t.st):
-        raise Blocked('请在 WorkBuddy 选中项目并授权只读或逐次审批后再引用文件。')
+        raise Blocked('请在 WorkBuddy 选中项目并授权「只读」或「跟随 Claude Code」后再引用文件。')
     import fnmatch
     if any(fnmatch.fnmatchcase(name,rule.partition('(')[0]) for rule in _cfg_active(t.st).get('permissions',{}).get('deny',[]) for name in ('Read','Glob')):
         raise Blocked('已选配置限制读取或列举，未展开附件。')
@@ -4568,10 +4559,13 @@ class Turn:
         self.until=time.monotonic()+TTL
         self.reply_kind=('answer' if title=='Claude 提问' else 'feedback' if getattr(self,'in_review',False) else '')
         self.reply_key=secrets.token_hex(4) if self.reply_kind else ''
-        if self.reply_kind:
+        grants=_grant_labels(title,options)
+        if grants:
+            summary+=' 在卡内输入完整选项名也会生效。'
+            if self.reply_kind=='feedback':summary+=' 填写其他意见会拒绝本次操作。'
+        elif self.reply_kind:
             summary+=(' 可直接填写答案。' if self.reply_kind=='answer' else ' 可直接填写拒绝意见。')
             summary+=' 或发送「'+('回答' if self.reply_kind=='answer' else '反馈')+' '+self.reply_key+' 文字」。'
-        summary,options,grants=_grant_options(title,summary,options)
         self.card_title=title
         self.pending=card(title,summary,options)
         _live_log(self.bridge,'card',title=title)
@@ -4611,7 +4605,7 @@ class Turn:
         mode=self.request('工具模式' if _real_active(st) else '项目授权',question,[
             ('仅对话','不向 Claude Code 提供项目目录。'),
             ('只读','允许原生读取和搜索项目，不开启终端、写入或扩展。'),
-            ('逐次审批','允许读取。命令、修改、扩展及子代理逐项确认。命令可能联网或写入目录外。')])
+            ('跟随 Claude Code','由 Claude Code 决定是否询问。已允许的操作可直接执行，包括写入和运行命令。')])
         self.check()
         if mode not in _REAL_MODE or time.monotonic()>=self.until:
             self.refused=True
@@ -4702,8 +4696,8 @@ class Turn:
         if msg.startswith('压缩上下文 '):msg='/compact '+msg.split(' ',1)[1]
         if self.background_prompt is not None:msg=self.background_prompt
         if self.repair:
-            if not (_real_active(st) and self.desktop_proof and self.can_ask and st.mode=='逐次审批' and not st.planning):
-                raise Blocked('修复并复测需要已连接项目、逐次审批和前台交互，请先退出计划模式。')
+            if not (_real_active(st) and self.desktop_proof and self.can_ask and st.mode=='跟随 Claude Code' and not st.planning):
+                raise Blocked('修复并复测需要已连接项目、「跟随 Claude Code」和前台交互，请先退出计划模式。')
             self.slim_prompt=self.repair.prompt()
             self.emit('**修复并复测** · 仅审批原命令，最多一次 Edit 和一次复测。拒绝即停止。每个写入或命令都需确认。\n\n')
         slim=self.slim_prompt is not None
@@ -4724,9 +4718,9 @@ class Turn:
         msg=_ts_prepare(self,msg)
         folder=_scope(st,b)
         enable=not slim and msg in ('启用扩展','加载扩展','连接扩展')
-        if enable and (not _real_active(st) or st.mode!='逐次审批' or st.planning):
-            return '启用外部扩展需要在真实项目中选择逐次审批，并退出计划模式。'
-        use_ext=enable or st.extensions and st.mode=='逐次审批' and not st.planning
+        if enable and (not _real_active(st) or st.mode!='跟随 Claude Code' or st.planning):
+            return '启用外部扩展需要在真实项目中选择「跟随 Claude Code」，并退出计划模式。'
+        use_ext=enable or st.extensions and st.mode=='跟随 Claude Code' and not st.planning
         if not _real_active(st) and msg.startswith('/') and msg.split()[0] not in ('/context','/compact','/help','/cost','/stats','/usage'):
             return '仅对话时请使用普通消息、/context 或 /compact。'
         if (st.planning or st.mode=='只读') and msg.startswith('/') and msg.split()[0] not in ('/context','/compact','/help','/cost','/stats','/usage'):
@@ -4803,10 +4797,10 @@ _HELP="""**WorkBuddy · Claude Code**
 「可插话 你的要求」本轮使用精简工具，生成时可在卡片中直接改要求，或点「继续看回复」。插话不会批准工具。
 「开启插话」「关闭插话」控制当前会话普通消息的插话卡，重载后恢复默认。卡片打开时回复暂存，后续审批会在继续时显示。
 WorkBuddy 普通输入可能等上一轮结束才送达。需要即时改变要求时请用插话卡。
-可直接在提问卡中填写答案，或在工具审批卡填写拒绝意见。也可按提示发送「回答 编号 文字」或「反馈 编号 文字」。批准时请核对内容并点选本卡带编号的授权项。手填完全相同的选项和编号也视为授权，单独填写「仅允许本次」不会批准。
+在当前卡片中点选按钮即可。卡内输入完整选项名也会生效。请通过「拒绝并反馈」提出修改要求。普通聊天文字不能授权。可按提问卡或「任务进度」提示发送「回答 编号 文字」或「反馈 编号 文字」。
 「历史会话」「分叉会话」「恢复会话」管理本任务原生会话。「原生配置」「配置状态」「重置配置」「导入技能」「移除技能」管理可选偏好和技能。
 
-直接发送开发需求，Claude Code 在所选项目中调用原生工具。可在「选择模式」切换只读或逐次审批。终端命令按当前账号权限执行，可能修改文件、访问项目外目录或联网。核对完整命令后再批准。
+直接发送开发需求，Claude Code 在所选项目中调用原生工具。可在「选择模式」切换「只读」或「跟随 Claude Code」。终端命令按当前账号权限执行，可能修改文件、访问项目外目录或联网。已获允许的操作可直接执行，Claude Code 请求确认时才显示审批卡。
 
 - 「桥接状态」「原生工具」「扩展状态」显示最近一次 CLI 返回的清单。
 - 「启用扩展」「停用扩展」控制显式的本地 MCP、Skill、子代理配置。
@@ -4851,7 +4845,7 @@ _LATE_RESERVED=_MODEL41_NAMES | frozenset((
     '上下文','上下文用量','压缩上下文','压缩会话','原生配置','复用配置','配置状态',
     '重置配置','导入技能','移除技能','停止任务','取消当前审批','取消审批','接回任务',
     '任务进度','任务状态','回答','反馈','拒绝并反馈','修复并复测','后台任务','精简任务',
-    '追加','即时追加','追加指令','只读','逐次审批','仅对话','可插话','开启插话','关闭插话',
+    '追加','即时追加','追加指令','只读','跟随 Claude Code','仅对话','可插话','开启插话','关闭插话',
     '实时对话','连续插话','查看回复','继续看回复','停止本轮','批准','允许','同意','取消','确认',YES,NO
 )) | frozenset(_HISTORY_NAMES)
 
@@ -5285,6 +5279,7 @@ class One:
                 self.states[sid]=fresh
             else:
                 state.__class__=State
+                if state.mode=='逐次审批':state.detach('未连接')
                 if not hasattr(state,"config_ref"):state.config_ref=None
                 if not hasattr(state,'timeline'):
                     state.timeline=[]
@@ -5479,7 +5474,7 @@ class One:
                     turn.cancel.set()
                     raise Blocked('审批已取消或已过期，未执行。')
                 selected=_card_choice(turn,body)
-                _live_log(self,'card_return',matched=bool(selected),typed=isinstance(selected,_Answer),choice=selected if selected in [NO,YES,'只读','逐次审批'] else None)
+                _live_log(self,'card_return',matched=bool(selected),typed=isinstance(selected,_Answer),choice=selected if selected in [NO,YES,'只读','跟随 Claude Code'] else None)
                 state.seen.add(key)
                 turn.pending=None
                 turn.wait.put(selected)

@@ -54,7 +54,7 @@ def offline(home,model=CLI):
         from preflight import version
         v=version('claude')
         print('Claude Code '+v+'，现有 CLI 可以启动。')
-        if v=='2.1.77':print('已选用 2.1.77 兼容模式。保留逐次审批，不加载外部扩展或子代理。')
+        if v=='2.1.77':print('已选用 2.1.77 兼容模式。转发 Claude Code 原生审批，不加载外部扩展或子代理。')
     else:
         mod.local_weights(model)
         winproc.binary('ollama')

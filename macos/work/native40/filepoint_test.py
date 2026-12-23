@@ -202,10 +202,10 @@ class Filepoint(unittest.TestCase):
     def test_mode(self):
         self.add()
         self.s.planning=True
-        self.assertIn('逐次审批',self.action())
+        self.assertIn('跟随 Claude Code',self.action())
         self.s.planning=False
         self.s.mode='只读'
-        self.assertIn('逐次审批',self.action())
+        self.assertIn('跟随 Claude Code',self.action())
         self.assertFalse(self.cards)
     def test_bounds(self):
         self.assertIsNone(self.action('回退文件是啥'))

@@ -5,10 +5,9 @@ import repair_test as rt
 
 
 # Only change the disposable copy created by Repair.fixture. Keep the same
-# handshake, stream-json event order, tool IDs, hooks and permission callbacks.
+# handshake, stream-json event order, tool IDs and permission callbacks.
 EXTRA = r"""
     if n >= 5:
-        assert decision['permissionDecision']=='ask'
         assert a['behavior']=='deny' and 'updatedInput' not in a
         assert a.get('interrupt') is (n==6)
         record('declined-extra',name=name,tid=tid,stop=a['interrupt'])

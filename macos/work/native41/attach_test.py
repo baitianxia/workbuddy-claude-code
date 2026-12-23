@@ -125,7 +125,7 @@ class Attach(unittest.TestCase):
             self.assertIn('note.txt',preview)
             self.assertNotIn('第二行',preview)
             self.assertEqual(http.question(q)['header'],'附件读取')
-            self.assertRegex(http.clicked_label(q,self.m.YES),r'·[A-F0-9]{6}$')
+            self.assertEqual(http.question(q)['options'][1]['label'],self.m.YES)
             self.answer(q,'拒绝')
             read.assert_not_called()
             self.assertIsNone(self.s0.session)

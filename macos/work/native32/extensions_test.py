@@ -69,8 +69,8 @@ class ExtensionTests(unittest.TestCase):
         self.assertIn('当前用户',plan.preview)
         with mod.extension_launch(self.home,plan.stamp) as extra:
             self.assertEqual(extra.tools,['Skill','Agent'])
-            self.assertIn('Task',extra.ask)
-            self.assertIn('mcp__wbtest__*',extra.ask)
+            for flag in ('--permission-mode','--permission-prompts','--settings'):
+                self.assertNotIn(flag,extra.args)
             path=Path(extra.args[extra.args.index('--plugin-dir')+1])
             self.assertEqual(sorted(x.name for x in path.rglob('*') if x.is_file()),['SKILL.md','plugin.json'])
         self.assertFalse(path.exists())
@@ -159,8 +159,7 @@ class ExtensionTests(unittest.TestCase):
                  CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS='1',CLAUDE_CODE_DISABLE_BACKGROUND_TASKS='1')
         with mod.extension_launch(self.home,self.plan().stamp) as extra:
             args=[str(CLAUDE),'--restricted','--strict-mcp-config','--setting-sources','','--model','qwen2.5:14b',
-                  '--permission-mode','manual','--permission-prompts','host','--permission-prompt-tool','stdio',
-                  '--settings',json.dumps({'disableAllHooks':True,'permissions':{'ask':['Read','AskUserQuestion',*extra.ask]}}),
+                  '--permission-prompt-tool','stdio',
                   '--tools',','.join(['Read','AskUserQuestion',*extra.tools]),'--verbose',
                   '--input-format','stream-json','--output-format','stream-json','--no-session-persistence',*extra.args,'-p']
             with subprocess.Popen(args,cwd=cwd,env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,
@@ -184,7 +183,7 @@ class ExtensionTests(unittest.TestCase):
             proc.stdin.flush()
         def control(subtype):
             send(dict(type='control_request',request_id=subtype,
-                      request=dict(subtype=subtype,hooks={},sdkMcpServers=[])))
+                      request=dict(subtype=subtype,sdkMcpServers=[])))
         control('initialize')
         init=False
         ready=False

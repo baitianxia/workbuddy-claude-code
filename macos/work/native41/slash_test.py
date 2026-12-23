@@ -100,13 +100,13 @@ class Completion(unittest.TestCase):
         self.assertIn('/clear',[o['label'] for o in http.question(q)['options']])
         _,approval=self.choose(q,'/clear')
         self.assertEqual(http.question(approval)['header'],'新建会话')
-        self.assertRegex(http.question(approval)['options'][1]['label'],r'^仅允许本次·[A-F0-9]{6}$')
+        self.assertEqual(http.question(approval)['options'][1]['label'],'仅允许本次')
         self.assertIn('拒绝',self.choose(approval,'拒绝')[0])
         self.assertFalse(self.w.history)
     def test_http_mode_requires_card(self):
         _,q=self.msg('命令 /permissions')
         self.assertIn(http.question(q)['header'],('项目授权','工具模式'))
-        self.assertNotIn('逐次审批',[o['label'] for o in http.question(q)['options']])
+        self.assertEqual([o['label'] for o in http.question(q)['options']],['仅对话','只读','跟随 Claude Code'])
         self.assertIn('仅对话',self.choose(q,'仅对话')[0])
         self.assertFalse(self.w.history)
     def test_http_menu_cancel(self):

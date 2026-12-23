@@ -91,7 +91,7 @@ class CardText(unittest.TestCase):
             self.assertIsNone(self.choice(value))
         self.answer(self.choice('长'*2000),'长'*2000)
     def test_no_text_on_administrative_card(self):
-        self.bind('项目授权','',[('只读','读取'),('逐次审批','审批')])
+        self.bind('项目授权','',[('只读','读取'),('跟随 Claude Code','审批')])
         self.assertIsNone(self.choice('自选答案'))
         self.assertEqual(self.choice('只读'),'只读')
     def test_no_text_on_confirmation(self):
@@ -105,8 +105,15 @@ class CardText(unittest.TestCase):
         self.bind('命令审批','feedback',[(m.NO,'拒绝'),(m.YES,'同意'),(m._FEEDBACK,'反馈')])
         for text in ('yes','同意','允许','好','仅允许本次!','先分析，不运行命令'):
             self.answer(self.choice(text),text)
-        for label in (m.NO,m.YES,m._FEEDBACK):
-            self.assertEqual(self.choice(label),label)
+        for structured in (True,False):
+            for label in (m.NO,m.YES,m._FEEDBACK):
+                self.assertEqual(self.choice(label,structured),label)
+            # The same answer must not cross over to an identical fresh card.
+            previous=self.pair(m.YES,structured)
+            old_id=self.turn.pending['id']
+            self.bind('命令审批','feedback',[(m.NO,'拒绝'),(m.YES,'同意'),(m._FEEDBACK,'反馈')])
+            self.assertNotEqual(old_id,self.turn.pending['id'])
+            self.denied(previous)
     def test_preset_and_custom_feedback(self):
         self.bind('反馈意见','feedback',list(m._ADVICE.items()))
         self.assertEqual(self.choice('缩小改动'),'缩小改动')
@@ -128,17 +135,23 @@ class DesktopText(unittest.TestCase):
         _,q=self.send('选择语言')
         msg,_=self.f.exchange(self.s,self.r,card=q,choice='自选答案',structured=True)
         self.assertIn('synthetic-done',msg)
-    def test_direct_rejection(self):
+    def reject_as_feedback(self,text):
         self.fixture('twice')
         _,q=self.send('运行测试')
-        msg,new=self.answer(q,'允许')
+        msg,new=self.answer(q,text)
         self.assertIn('拒绝',msg)
         self.assertNotEqual(new['id'],q['id'])
-        self.assertTrue(self.rows('denied')[0]['reason'].endswith('允许'))
+        self.assertTrue(self.rows('denied')[0]['reason'].endswith(text))
         self.answer(q)
         self.assertFalse(self.rows('fixture-ok'))
         self.assertIn('拒绝',self.answer(new,'拒绝')[0])
         self.assertFalse(self.rows('fixture-ok'))
+    def test_direct_rejection(self):
+        self.reject_as_feedback('允许')
+    def test_wrong_label_one_character(self):
+        self.reject_as_feedback('仅允许本回')
+    def test_no_prefix_matching(self):
+        self.reject_as_feedback('仅允许本次请勿执行')
     def test_feedback_card_text(self):
         self.fixture('twice')
         _,q=self.send('运行测试')

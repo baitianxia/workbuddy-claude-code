@@ -6,7 +6,7 @@
 
 | 系统 | 安装包 | 说明 |
 | --- | --- | --- |
-| Windows 10 / 11 x64 | [Windows 42 试用包](packages/WorkBuddy-ClaudeCode-Windows-x64-42.zip) | [安装、诊断与回退](windows/先读我.txt) |
+| Windows 10 / 11 x64 | [Windows 43 试用包](packages/WorkBuddy-ClaudeCode-Windows-x64-43.zip) | [安装、诊断与回退](windows/先读我.txt) |
 | macOS | [macOS 41 试用包](packages/WorkBuddy-18468-终端测试版.zip) | [使用说明](macos/使用说明.md) |
 
 点击上方对应的 ZIP，再选择 **Download raw file**。安装包不含模型权重、登录凭据或会话记录。[SHA256SUMS](packages/SHA256SUMS) 可用于核对下载文件。
@@ -25,6 +25,8 @@
 | 仅要求 Base URL 时 | `http://127.0.0.1:18468/v1` |
 | 模型 ID | `claude-code-cards` |
 | Windows API Key | 控制面板的「连接密钥」 |
+
+第 42 版若在校验安装包时提示权限错误，请将第 43 版解压到新目录，再用原账号双击 `01-Setup.cmd`。无需卸载或修改权限。首次安装未完成也能从解压目录运行 `03-Check.cmd`，检查安装包和文件读写权限。
 
 以后双击 `02-Start.cmd`。如需诊断，先停服务再运行 `03-Check.cmd`。升级后可用 `04-Rollback.cmd` 切回上一个已安装版本。
 
@@ -50,4 +52,4 @@
 
 macOS 版在 WorkBuddy 主聊天框中用 7B 和 14B 测过。Windows 版在 Mac 上完成了跨平台回归和解压后模拟安装。真实双轮推理复用了 Mac 已运行的 Ollama。Windows 原生安装、进程和签名校验、界面与审批仍需在 Windows 电脑上实测。
 
-源码按平台放在 [windows](windows) 和 [macos](macos)。Windows 的安装清单逐字节校验文件，修改源码后需要同步更新清单。macOS 版可在 `macos` 目录运行 `python3 -B work/native41/check_all.py` 复查离线测试。
+源码按平台放在 [windows](windows) 和 [macos](macos)。Windows 的安装清单逐字节校验文件，修改源码后在仓库根目录运行 `python -B tools/package_windows.py` 更新清单和试用包，用 `python -B -m unittest discover -s tests` 测试权限检查和安装流程。macOS 版可在 `macos` 目录运行 `python3 -B work/native41/check_all.py` 复查离线测试。

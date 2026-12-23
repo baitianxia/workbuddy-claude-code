@@ -10,7 +10,7 @@ def run(home,default):
         try:ctypes.windll.shcore.SetProcessDpiAwareness(1)
         except (OSError,AttributeError):pass
     root=tk.Tk()
-    root.title('WorkBuddy  ×  Claude Code    |    Windows 试用版 42')
+    root.title('WorkBuddy  ×  Claude Code    |    Windows 试用版 43')
     root.configure(bg='#f4f6f8')
     root.option_add('*Font',('Microsoft YaHei UI',10))
     styles=ttk.Style()

@@ -35,8 +35,18 @@ def _identity(s):
     return f'{s.st_dev}.{s.st_ino}'
 
 
-def _deny():
-    raise PermissionError('无法核验文件归属、访问权限或路径身份。请使用当前用户的本机私有目录，避开链接和同步目录。')
+def _deny(code='PATH-IDENTITY'):
+    reason = {
+        'ACL-OWNER': '当前用户不是该文件或目录的所有者。',
+        'ACL-NULL': '文件或目录没有访问控制列表。',
+        'ACL-ACE': '无法安全识别一条访问权限规则。',
+        'ACL-WRITE': '其他账户具有写入、删除或修改权限的能力。',
+        'ACL-READ': '其他账户可以读取私有数据。',
+        'PATH-LINK': '路径包含链接或重解析点。',
+        'PATH-DISK': '请使用本机固定磁盘。',
+        'PATH-IDENTITY': '文件类型或路径身份校验未通过。'
+    }[code]
+    raise PermissionError(f'[WB-{code}] {reason}')
 
 
 def _name(path):
@@ -50,7 +60,7 @@ def _name(path):
 
 def _kind(info, directory):
     if getattr(info, 'st_file_attributes', 0) & 0x400:
-        _deny()
+        _deny('PATH-LINK')
     if directory:
         if not stat.S_ISDIR(info.st_mode):
             _deny()
@@ -126,11 +136,17 @@ if _WIN:
         if error:
             raise c.WinError(error)
         try:
-            if _sid_bytes(owner.value) != _USER or not acl.value:
-                _deny()
+            if _sid_bytes(owner.value) != _USER:
+                _deny('ACL-OWNER')
+            if not acl.value:
+                _deny('ACL-NULL')
+            # CPython mkdir(0o700) grants OWNER RIGHTS (S-1-3-4). This SID
+            # denotes this object's owner, already verified above, not CREATOR OWNER.
+            owner_rights = bytes.fromhex('010100000000000304000000')
             # DELETE, WRITE_DAC, WRITE_OWNER, GENERIC_ALL, GENERIC_WRITE,
             # write, append, write extended attributes, delete child, set attributes.
-            rights = 0x500D0156
+            write_rights = 0x500D0156
+            rights = write_rights
             if private:
                 rights |= 0x80000001  # GENERIC_READ and read/list contents
             count = w.WORD.from_address(acl.value + 4).value
@@ -141,14 +157,14 @@ if _WIN:
                 if flags & 8 or kind in (1, 6, 10, 12):  # inherit-only or deny
                     continue
                 if kind != 0 or w.WORD.from_address(ptr.value + 2).value < 16:
-                    _deny()
+                    _deny('ACL-ACE')
                 mask = _D.from_address(ptr.value + 4).value
                 if not mask & rights:
                     continue
                 sid = ptr.value + 8
-                if _sid_bytes(sid) == _USER or _wellknown(sid, 22) or _wellknown(sid, 26):
+                if _sid_bytes(sid) in (_USER, owner_rights) or _wellknown(sid, 22) or _wellknown(sid, 26):
                     continue  # LocalSystem and built-in Administrators
-                _deny()
+                _deny('ACL-WRITE' if mask & write_rights else 'ACL-READ')
         finally:
             _freesec(desc)
 
@@ -169,7 +185,9 @@ if _WIN:
         try:
             data = (_D * 2)()
             _check(_attr(h, 9, data, c.sizeof(data)))  # FileAttributeTagInfo
-            if _filetype(h) != 1 or data[0] & 0x400 or bool(data[0] & 16) != directory:
+            if data[0] & 0x400:
+                _deny('PATH-LINK')
+            if _filetype(h) != 1 or bool(data[0] & 16) != directory:
                 _deny()
             if mode != 'parent':
                 _access(h, private)
@@ -181,7 +199,7 @@ if _WIN:
     @contextmanager
     def _chain(path):
         if _drive(path.anchor) != 3:  # DRIVE_FIXED, no mapped shares
-            _deny()
+            _deny('PATH-DISK')
         with ExitStack() as stack:
             for parent in reversed(path.parents):
                 if parent != parent.parent:

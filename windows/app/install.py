@@ -1,6 +1,7 @@
 """Installer and version selector. Called by the four .cmd files in isolated mode."""
 import ctypes, hashlib, json, os, re, secrets, shutil, struct, subprocess, sys, tempfile
 from pathlib import Path
+from types import ModuleType
 BUNDLE=Path(__file__).resolve().parent.parent
 MODULES=('engine','host','winfs','winproc','winorigin','winpath','media','panel','bridge','install','preflight')
 ACTIONS=('01-Setup','02-Start','03-Check','04-Rollback')
@@ -31,8 +32,8 @@ def mkdir(path):
     if path.resolve(strict=True)!=path or not path.is_dir() or path.is_symlink() or getattr(path.stat(follow_symlinks=False),'st_file_attributes',0)&1024:
         raise ValueError('请使用本地用户目录，不能使用链接。')
     return path
-def stage(bundle,home):
-    code=review(bundle)
+def stage(bundle,home,expected=None):
+    code=review(bundle,expected)
     releases=mkdir(home/'releases')
     target=releases/code
     if not target.exists():
@@ -47,6 +48,72 @@ def stage(bundle,home):
             if tmp.exists():shutil.rmtree(tmp)
     review(target,code)
     return target
+
+def verified_fs(bundle,code):
+    # Run only the checked source bytes, without adding the unpacked app to sys.path.
+    manifest=(bundle/'manifest.json').read_bytes()
+    path=bundle/'app'/'winfs.py'
+    source=path.read_bytes()
+    if digest(manifest)[:16]!=code or digest(source)!=json.loads(manifest)['app/winfs.py']:
+        raise ValueError('权限检查模块已变化，请重新解压。')
+    module=ModuleType('_wb_install_fs')
+    module.__file__=str(path)
+    exec(compile(source,str(path),'exec'),vars(module))
+    return module
+
+def permission_error(label,exc):
+    reason=str(exc)
+    if not reason.startswith('[WB-'):
+        reason='[WB-PATH-ACCESS] 系统拒绝访问。错误号 '+str(getattr(exc,'winerror',None) or exc.errno)
+    return PermissionError(label+' '+reason)
+
+def check_dirs(fs,home,release,*,existing_only=False):
+    for path,label in ((home,'安装目录 WBClaude'),(home/'releases','版本目录 releases'),
+                       (release,'当前版本目录'),(release/'app','当前版本 app 目录'),
+                       (home/'app','启动器 app 目录')):
+        if path!=home and (existing_only or path==home/'app') and not os.path.lexists(path):
+            continue
+        try:fs.secure(path,directory=True,private=True)
+        except PermissionError as exc:raise permission_error(label,exc) from None
+
+def probe_storage(fs,home):
+    # Mirror creation, inheritance, replacement and readback without touching user data.
+    try:
+        with tempfile.TemporaryDirectory(dir=home,prefix='check-') as tmp:
+            folder=Path(tmp)
+            fs.secure(folder,directory=True,private=True)
+            src,dst=folder/'probe.tmp',folder/'probe.dat'
+            fs.append_record(src,b'WB')
+            fs.commit(src,dst)
+            if fs.read(dst,2,private=True)!=b'WB':
+                raise RuntimeError('[WB-PATH-IO] 临时文件读写不一致。')
+    except PermissionError as exc:raise permission_error('临时目录与文件读写',exc) from None
+
+def prepare(mode,home):
+    if mode in ('setup','check') and BUNDLE!=home:
+        print('WorkBuddy × Claude Code  |  Windows 试用版 43\n正在校验安装包…',flush=True)
+        code=review(BUNDLE)
+        print('安装包校验通过。正在检查安装目录和文件权限…',flush=True)
+        fs=verified_fs(BUNDLE,code)
+        check_dirs(fs,home,home/'releases'/code,existing_only=True)
+        probe_storage(fs,home)
+        print('安装目录权限和临时文件读写检查通过。',flush=True)
+        data=settings(home)
+        if mode=='check' and not data:
+            print('尚未完成安装。请双击 01-Setup.cmd 继续。')
+            return None
+        if mode=='setup':
+            release=stage(BUNDLE,home,code)
+            check_dirs(fs,home,release)
+            return release,data
+    else:
+        data=settings(home)
+    if not data:raise RuntimeError('请从解压后的完整安装包双击 01-Setup.cmd。')
+    release=selected(home,data,mode=='rollback')
+    fs=verified_fs(release,release.name)
+    check_dirs(fs,home,release)
+    return release,data
+
 def settings(home):
     f=home/'active.json'
     if not f.exists():return {}
@@ -147,22 +214,14 @@ def execute():
     if ctypes.windll.shell32.IsUserAnAdmin():raise RuntimeError('请用普通用户双击启动，勿使用管理员权限。')
     root=Path(os.environ['LOCALAPPDATA'])
     if not root.is_absolute() or root.resolve()!=root or not re.fullmatch('[A-Za-z]:',root.drive):raise ValueError('本地应用目录不可用。')
-    home=mkdir(root/'WBClaude')
+    try:home=mkdir(root/'WBClaude')
+    except PermissionError as exc:raise permission_error('创建安装目录 WBClaude',exc) from None
+    prepared=prepare(mode,home)
+    if prepared is None:return
+    release,data=prepared
     os.chdir(home)
-    data=settings(home)
-    if mode=='setup' and BUNDLE==home:
-        if not data:raise RuntimeError('请从解压后的完整安装包重新安装。')
-        bundle=selected(home,data)
-    else:bundle=BUNDLE
-    if mode=='setup':
-        print('WorkBuddy × Claude Code  |  Windows 试用版 42\n正在校验安装包…',flush=True)
-        release=stage(bundle,home)
-    else:
-        if not data:raise RuntimeError('请先双击 01-Setup.cmd。')
-        release=selected(home,data,mode=='rollback')
     sys.path.insert(0,str(release/'app'))
-    import winfs,bridge
-    for d in (home,home/'releases',release,release/'app'):winfs.secure(d,directory=True,private=True)
+    import bridge
     if mode=='rollback':
         if data['previous']==data['active']:raise RuntimeError('还没有可回退的上一个版本。')
         if not bridge.port_free():raise RuntimeError('请先关闭当前桥接面板。')
@@ -192,6 +251,9 @@ if __name__=='__main__':
     except KeyboardInterrupt:print('操作已取消。');sys.exit(1)
     except Exception as exc:
         print('\n启动未完成。'+type(exc).__name__+'  '+str(exc)[:500],file=sys.stderr)
-        print('可双击 03-Check.cmd 诊断，或重跑 01-Setup.cmd。',file=sys.stderr)
+        if sys.argv[1:]==['check']:
+            print('请保留错误所在行和 WB 错误码。请勿发送连接密钥。',file=sys.stderr)
+        else:
+            print('可双击解压目录里的 03-Check.cmd 诊断，或重跑 01-Setup.cmd。',file=sys.stderr)
         sys.exit(1)
 

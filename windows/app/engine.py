@@ -491,7 +491,7 @@ def _real_desktop(sid,rid,meta,out,b):
         _live_log(b,'desktop_origin',client=client,reason=type(error).__name__)
         return False
 
-VERSION='WB-LIVE-42-WIN'
+VERSION='WB-LIVE-43-WIN'
 def digest(s):return hashlib.sha256(s.encode()).hexdigest()
 
 def live_tree(project):

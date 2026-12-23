@@ -73,7 +73,7 @@ def check(home,model):
     def live():
         if not bridge.port_free():raise RuntimeError('请先点面板中的停止按钮再运行完整诊断，18468 已在使用。')
         bridge.serve(home,model,None,threading.Event(),lambda k,t:info(t),diagnostic=True)
-    info('WB-LIVE-42-WIN  /  Windows '+platform.version()+'  /  '+platform.machine()+'  /  Python '+platform.python_version())
+    info('WB-LIVE-43-WIN  /  Windows '+platform.version()+'  /  '+platform.machine()+'  /  Python '+platform.python_version())
     info('启动模型  '+model)
     for name in ('git','bash','claude','ollama'):attempt(name,lambda n=name:version(n))
     attempt('Windows 当前用户进程',process)

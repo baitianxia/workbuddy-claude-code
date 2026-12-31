@@ -6,6 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import Mock, patch
 from uuid import uuid4
@@ -171,16 +172,55 @@ class Branches(unittest.TestCase):
             with self.subTest(path=path), patch.object(engine, '_hist_folders', return_value=[path]):
                 self.assertEqual([place.name for place in engine._hist_places(SimpleNamespace(st=self.a))], expected)
 
-    def test_session_of_another_open_task_is_not_shared(self):
-        folder, source = Path(self.a.meta), str(uuid4())
-        other = self.task('task-b')
+    def test_two_tasks_never_work_in_one_session(self):
+        folder = Path(self.a.meta)
+        other = self.task('task-b', folder)
+        self.assertEqual(self.chat('one', 'task-b'), 'one')
+        source = other.session
         self.transcript(folder, source)
-        other.session = source
         self.assertIn('另一个 WorkBuddy 任务正在使用', self.chat('/cc-resume '+source))
-        self.assertNotEqual(self.a.session, source)
-        other.session = None
+        self.assertIsNone(self.a.session)
+        # After a restart the bridge has not loaded the other task.
+        engine.close_live_sessions(self.bridge)
+        del self.bridge.states['task-b']
         self.assertIn('已切换到会话', self.chat('/cc-resume '+source))
-        self.assertEqual(self.a.session, source)
+        self.assertEqual((self.chat('two'), self.a.session), ('two', source))
+        other = self.bridge.states['task-b'] = self.store.state(self.bridge, 'task-b', str(folder))
+        self.assertEqual(other.session, source)
+        count = self.spawn.call_count
+        self.assertIn('另一个 WorkBuddy 任务正在使用', self.chat('three', 'task-b'))
+        self.assertEqual(self.spawn.call_count, count)
+        # A session that began in the running turn has no process waiting yet.
+        channel = self.bridge.live_sessions.pop(self.a)
+        self.assertFalse(engine._session_taken(self.bridge, other, source))
+        self.a.current = SimpleNamespace(thread=threading.current_thread(), job=SimpleNamespace(session=source))
+        self.a.using = None
+        self.assertTrue(engine._session_taken(self.bridge, other, source))
+        self.a.current, self.bridge.live_sessions[self.a] = None, channel
+        # A copy is free, and so is the session once the first task has left it.
+        self.assertIn('分支', self.chat('/cc-branch', 'task-b'))
+        self.assertEqual(self.chat('four', 'task-b'), 'four')
+        self.assertNotEqual(other.session, source)
+        self.transcript(folder, other.session)
+        self.assertIn('另一个 WorkBuddy 任务正在使用', self.chat('/cc-resume '+other.session))
+        engine.close_live_sessions(self.bridge)
+        self.assertIn('已切换到会话', self.chat('/cc-resume '+other.session))
+
+    def test_the_mode_stays_with_its_session(self):
+        folder, first, second = Path(self.a.meta), str(uuid4()), str(uuid4())
+        for sid in (first, second):self.transcript(folder, sid)
+        self.a.session, self.a.cli_mode, self.a.plan_from = first, 'plan', 'acceptEdits'
+        self.chat('/cc-plan')
+        self.assertIn('已切换到会话', self.chat('/cc-resume '+second))
+        self.assertEqual((self.a.cli_mode, self.a.next_mode, self.a.plan_from), (None, None, None))
+        with patch.object(engine.Native, 'rpc', side_effect=AssertionError):
+            # The new session is not in plan mode, so there is nothing to leave.
+            self.chat('/wb 退出计划模式')
+            job = SimpleNamespace(st=self.a, rpc=Mock())
+            self.a.cli_mode = 'acceptEdits'
+            engine.Native._switch_mode(job)
+        job.rpc.assert_not_called()
+        self.assertEqual((self.a.cli_mode, self.a.next_mode), ('acceptEdits', None))
 
     def test_sessions_are_listed_by_title_or_first_message(self):
         folder = Path(self.a.meta)

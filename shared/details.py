@@ -93,7 +93,7 @@ def bridge_status(turn):
     if getattr(turn,'project_notice',''):lines.append(turn.project_notice)
     if st.receipt:lines.append(_receipt_text(st.receipt))
     if st.inventory:
-        mode='plan' if st.next_mode=='plan' else st.next_mode or st.cli_mode or '未返回'
+        mode='plan' if st.next_mode=='plan' else (st.plan_from or 'default') if st.next_mode==_PLAN_END and st.cli_mode=='plan' else st.cli_mode or '未返回'
         lines.append('Claude Code '+st.inventory['version']+' · 模型 '+(st.inventory['model'] or '未返回')+' · 权限模式 '+mode)
         for key,title in (('tools','工具'),('agents','子代理'),('skills','Skill'),('mcp','MCP')):
             lines.append(title+'　'+('、'.join(st.inventory[key])[:3000] or '无'))

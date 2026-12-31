@@ -86,6 +86,25 @@ class Questions(unittest.TestCase):
                          dict(behavior='allow', toolUseID='tool', updatedInput=expected))
         self.assertNotIn('CLI, API', str(self.log.call_args_list))
 
+    def test_a_line_break_in_a_heading_does_not_break_the_answer(self):
+        options = [dict(label='甲', description=''), dict(label='乙', description='')]
+        rows = [dict(header='发布\n范围', question='选\n哪个？', options=options), dict(header=' 目标\r\n环境 ', question='哪些？', multiSelect=True, options=options)]
+        for questions in (rows[:1], rows):
+            with self.subTest(count=len(questions)):
+                turn = object.__new__(engine.Turn)
+                turn.st, turn.bridge, turn.job = SimpleNamespace(io=threading.RLock()), None, None
+                turn.can_ask, turn.output_lost, turn.card_text = True, False, ''
+                turn.check, turn.waited, turn.events = Mock(), lambda: 0, Mock()
+                def reply(event):
+                    specs = json.loads(event[1]['function']['arguments'])['questions']
+                    self.assertNotIn('\n', ''.join(q['question']+q['header'] for q in specs))
+                    text = '\n'.join(' · '+q['question']+' → '+q['options'][1]['label'] for q in specs)
+                    body = dict(messages=[dict(role='assistant', tool_calls=[event[1]]), dict(role='tool', tool_call_id=event[1]['id'], content=text)])
+                    turn.wait.put(engine._card_reply(turn, body)[0])
+                turn.events.put.side_effect = reply
+                answer = engine.native_question(turn, dict(questions=questions))
+                self.assertEqual(answer, dict(questions=questions, answers={q['question']: '乙' for q in questions}))
+
     def test_custom_text_and_approval_labels_are_only_answers(self):
         typed = 'API, 自定义 A → B, C'
         lines = [' · '+self.prompts[0]+' → '+typed, ' · '+self.prompts[1]+' → 仅允许本次']

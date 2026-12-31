@@ -213,7 +213,8 @@ def _cc_expanded(raw):
     name=m and (m[2] or m[4])
     if not name or not _S41_NAME.fullmatch(name) or _cc_slug(name)!=m[1]:
         raise _InvalidShortcut('没有识别这条菜单命令。请直接发送「/名称 参数」。')
-    return '/cc-'+name[1:]+(' '+m[3] if m[3] else '')
+    # The exact name. Only one that looks like a shortcut needs the prefix.
+    return ('/cc-' if name.startswith('/cc-') else '/')+name[1:]+(' '+m[3] if m[3] else '')
 
 _IMAGE_QUERY=re.compile(r'(?:<image_local_path>'+_IMAGE_QUERY_ROOT+r'[^<>\r\n]+</image_local_path>\s*){1,4}')
 
@@ -890,7 +891,7 @@ def _real_desktop(sid,rid,meta,out,b):
         _live_log(b,'desktop_origin',client=client,reason=type(error).__name__)
         return False
 
-VERSION='WB-LIVE-88'
+VERSION='WB-LIVE-89'
 
 
 def live_tree(project):
@@ -930,6 +931,7 @@ class State:
         self.pending_fork=None
         # What the CLI last reported, and a change it makes with the next message.
         self.cli_mode=self.next_mode=self.plan_from=None
+        self.using=None  # The session its last process was started for.
 
     def restore(self,b,obj):
         self.session=obj['cli']
@@ -1183,7 +1185,7 @@ def bridge_status(turn):
     if getattr(turn,'project_notice',''):lines.append(turn.project_notice)
     if st.receipt:lines.append(_receipt_text(st.receipt))
     if st.inventory:
-        mode='plan' if st.next_mode=='plan' else st.next_mode or st.cli_mode or '未返回'
+        mode='plan' if st.next_mode=='plan' else (st.plan_from or 'default') if st.next_mode==_PLAN_END and st.cli_mode=='plan' else st.cli_mode or '未返回'
         lines.append('Claude Code '+st.inventory['version']+' · 模型 '+(st.inventory['model'] or '未返回')+' · 权限模式 '+mode)
         for key,title in (('tools','工具'),('agents','子代理'),('skills','Skill'),('mcp','MCP')):
             lines.append(title+'　'+('、'.join(st.inventory[key])[:3000] or '无'))
@@ -1331,7 +1333,8 @@ class NativeEvents:
                 # Request, parameters and outcome share a single row. Tools of
                 # one message then keep the order in which they returned.
                 pending=self._pending_tools.pop(key[1],[])
-                params=self._tools41[key[1]].get('args','') if pending else ''
+                # A failure is shown on its own, away from an earlier request row.
+                params=self._tools41[key[1]].get('args','') if pending or error else ''
                 if params:
                     label,separator,preview=text.partition('\n\n')
                     text=label+' · '+params+separator+preview
@@ -2241,10 +2244,12 @@ import datetime
 
 # Sessions and turns come from the transcripts that Claude Code itself keeps.
 _HISTORY_GONE='没有找到这个会话的记录。'
-_HIST_COMMAND=re.compile(r'\s*(?:<command-message>[^<]*</command-message>\s*)?<command-name>([^<]+)</command-name>')
-_HIST_ARGS=re.compile(r'<command-args>(.*?)</command-args>',re.S)
-# Written by Claude Code in the user's name: command output and notices.
-_HIST_NOTICE=re.compile(r'\s*(?:<(?:local-command-|bash-|task-notification|system-reminder)|\[Request interrupted by user)')
+# What Claude Code itself writes in the user's name.
+_HIST_COMMAND=re.compile(r'\s*(?:<command-message>[^<]*</command-message>\s*)?<command-name>([^<]+)</command-name>\s*'
+                         r'(?:<command-message>[^<]*</command-message>\s*)?(?:<command-args>(.*)</command-args>\s*)?',re.S)
+_HIST_SHELL=re.compile(r'\s*<bash-input>(.*)</bash-input>\s*',re.S)
+_HIST_TAGS='(?:local-command-[a-z]+|bash-[a-z]+|task-notification|system-reminder)'
+_HIST_NOTICE=re.compile(r'\s*(?:<'+_HIST_TAGS+r'[ >].*</'+_HIST_TAGS+r'>|\[Request interrupted by user(?: for tool use)?\])\s*',re.S)
 
 def _hist_content(row):
     message=row.get('message')
@@ -2258,10 +2263,15 @@ def _hist_said(row):
         blocks=[block for block in content if isinstance(block,dict)]
         if any(block.get('type')=='tool_result' for block in blocks):return None
         content=' '.join(str(block.get('text') or '') for block in blocks)
-    if not isinstance(content,str) or _HIST_NOTICE.match(content):return None
-    if command:=_HIST_COMMAND.match(content):
-        args=_HIST_ARGS.search(content,command.end())
-        content=command[1]+' '+(args[1] if args else '')
+    if not isinstance(content,str):return None
+    source,origin=row.get('promptSource'),row.get('origin')
+    kind=origin.get('kind') if isinstance(origin,dict) else None
+    if source or kind:
+        # Claude Code says where it came from. The text can be anything.
+        if source=='system' or kind not in (None,'human'):return None
+    elif command:=_HIST_COMMAND.match(content):content=command[1]+' '+(command[2] or '')
+    elif command:=_HIST_SHELL.fullmatch(content):content='! '+command[1]
+    elif _HIST_NOTICE.fullmatch(content):return None
     return ' '.join(_shapes(content).split())
 
 def _hist_short(text):
@@ -2325,7 +2335,7 @@ def _hist_name(turn,path):
             if row.get('type')=='custom-title':title=str(row.get('customTitle') or '') or title
             elif row.get('type')=='ai-title':made=str(row.get('aiTitle') or '') or made
             elif not first and (said:=_hist_said(row)):
-                if said.startswith('/'):command=command or ('' if said in _CLI_RESETS else said)
+                if said.startswith('/'):command=command or ('' if _cli_head(said) in _CLI_RESETS else said)
                 else:first=said
     except OSError:pass
     return _hist_short(' '.join(_shapes(title or made or first or command or '空会话').split()))
@@ -2363,7 +2373,8 @@ def _hist_turns(turn):
     """The messages that led to the current position, oldest first.
 
     Each names the message before it, where the conversation can continue
-    without it. That is None for the first one.
+    without it. That is None for the first one. Claude Code cannot return to
+    what it has compacted, so those turns only count.
     """
     s=turn.st
     source,at,_=s.pending_fork or (s.session,None,'')
@@ -2377,21 +2388,24 @@ def _hist_turns(turn):
         point=(row.get('type') in ('user','assistant','system')
                and not (isinstance(content,str) and content.startswith('<local-command-caveat')))
         node=rows[uid]=dict(uid=uid,kind=row['type'],said=_hist_said(row),point=point,
-                            when=row.get('timestamp'),parent=rows.get(row.get('parentUuid')))
+                            when=row.get('timestamp'),parent=rows.get(row.get('parentUuid')),
+                            earlier=rows.get(row.get('logicalParentUuid')))
     if at:node=rows.get(at)
     if not node:raise Blocked(_HISTORY_GONE)
     chain=[]
     while node:
         chain.append(node)
-        node=node['parent']
-    turns,before=[],None
+        node=node['parent'] or node['earlier']
+    turns,number,before=[],0,None
     for node in reversed(chain):
+        if node['earlier'] and not node['parent']:turns,before=[],None
         said=node['said']
-        name=said.split(' ',1)[0] if said else ''
+        name=_cli_head(said or '')
         if name in _CLI_RESETS:continue  # The first message comes after it.
         if said is not None and name!='/compact':
+            number+=1
             if not said:said='图片 · '+_hist_clock(node['when'])
-            turns.append(_HistTurn(len(turns)+1,node['uid'],before,_hist_short(said)))
+            turns.append(_HistTurn(number,node['uid'],before,_hist_short(said)))
         if node['point'] and (before or node['kind']!='system'):before=node['uid']
     return turns
 
@@ -2400,18 +2414,19 @@ def _hist_clock(when):
     except (TypeError,ValueError):return ''
 
 
-def _select_history(turn,session,pending):
+def _select_history(turn,session,pending,**changes):
     # A selection changes local routing only. It cannot send a prompt or
     # claim that Claude Code has already created the selected fork.
     s,b=turn.st,turn.bridge
     turn.check()
     _retire_session(b,s,preserve_cards=True)
-    old=s.session,s.pending_fork,s.inventory,s.receipt
+    changes.update(session=session,pending_fork=pending,inventory={},receipt=None)
+    old={name:getattr(s,name) for name in changes}
     try:
-        s.session,s.pending_fork,s.inventory,s.receipt=session,pending,{},None
+        vars(s).update(changes)
         if getattr(b,'store',None):b.store.save(s)
     except BaseException:
-        s.session,s.pending_fork,s.inventory,s.receipt=old
+        vars(s).update(old)
         raise
     s.done.clear()
 
@@ -2462,9 +2477,10 @@ def resume_action(turn,which=''):
     else:sid=_hist_pick(turn,rows)
     if not sid:return '已取消，保留当前会话。'
     if sid==s.session and not s.pending_fork:return '已经在这个会话中，可以直接继续对话。'
-    if any(other is not s and other.session==sid for other in list(getattr(b,'states',{}).values())):
-        return '另一个 WorkBuddy 任务正在使用这个会话，请在那个任务中继续。'
-    _select_history(turn,sid,None)
+    with b.guard:
+        if _session_taken(b,s,sid):return _SESSION_TAKEN
+    # The mode belongs to the session. Claude Code reports it at the start.
+    _select_history(turn,sid,None,cli_mode=None,next_mode=None,plan_from=None)
     return '已切换到会话 '+sid[:8]+'…，下一条消息从那里继续。'
 
 
@@ -2494,7 +2510,7 @@ def _nq_questions(data):
         if type(options) is not list or not options or type(q.get('question')) is not str:return None
         if not all(type(o) is dict and type(o.get('label')) is str for o in options):return None
         text=lambda value:value if type(value) is str else ''
-        questions.append(dict(question=q['question'],header=text(q.get('header')),multiSelect=q.get('multiSelect') is True,
+        questions.append(dict(question=q['question'],header=' '.join(text(q.get('header')).split()),multiSelect=q.get('multiSelect') is True,
             options=[dict(label=o['label'],description=text(o.get('description')),preview=text(o.get('preview'))) for o in options]))
     return questions
 
@@ -2619,7 +2635,7 @@ def _nq_form(turn,questions):
         kind='多选' if multi else '单选'
         # The desktop uses the displayed question as a line key. Keep it
         # single-line, distinct and free of the result separator.
-        header=q['header'].strip()
+        header=q['header']
         text=(header+' · ' if header else '')+' '.join(q['question'].split())
         prefix=f'{i}. ' if len(questions)>1 else ''
         if not header or len(header.encode('utf-16-le'))>24:header=kind
@@ -2680,7 +2696,7 @@ def mcp_elicitation(turn,request):
     if not getattr(turn,'can_ask',True):return dict(action='cancel')
     name=_shapes(str(request.get('mcp_server_name') or 'MCP'))
     lines=[str(request[key]) for key in ('message','url') if request.get(key)]
-    turn.emit('**MCP '+name+' 请求填写信息**'+_literal('\n'.join(lines) or name))
+    turn.show_request('**MCP '+name+' 请求填写信息**'+_literal('\n'.join(lines) or name))
     schema=request.get('requested_schema')
     fields=schema.get('properties') if isinstance(schema,dict) else None
     if request.get('mode')=='url' or not isinstance(fields,dict) or not fields:
@@ -3586,6 +3602,12 @@ class _ReplyQueue(queue.Queue):
                            for kind,value in self.queue if kind in ('buffer','text','failures'))
             except (OSError,ValueError):return True  # Report it when it is read.
 
+    def skip_card(self,question):
+        # WorkBuddy has the card, and so everything in front of it.
+        with self.mutex:
+            place=next((i for i,item in enumerate(self.queue) if item[0]=='question' and item[1] is question),-1)
+            for _ in range(place+1):self.queue.popleft()
+
     def restore(self,text,question):
         with self.not_empty:
             if question:self.queue.appendleft(('question',question))
@@ -4109,7 +4131,9 @@ def rewind_action(turn,which=''):
     if which and not re.fullmatch('[1-9][0-9]{0,8}',which):
         return '请发送 /cc-rewind 选择轮次，或在命令后加轮次编号。'
     points=_hist_turns(turn)[::-1] if s.session else []
-    if which:points=[point for point in points if point.number==int(which)]
+    if which:
+        if points and int(which)<points[-1].number:return f'第 {which} 轮在上次压缩上下文之前，Claude Code 不能回到那里。'
+        points=[point for point in points if point.number==int(which)]
     if not points:return '当前会话没有'+('这一轮。' if which else '可以回退的轮次。')
     if _activity_pending(b,s):return '仍有待处理的后台卡片，请先发送「/wb 接回后台卡片」。'
     point=points[0] if which else _rw_pick(turn,points)
@@ -4125,7 +4149,7 @@ def rewind_action(turn,which=''):
         if not files:options=options[1:2]
         options.append(('取消','不作改动。'))
         if files:
-            turn.emit('**'+label+'及之后改动的文件** · +'+str(report.get('insertions',0))+' −'
+            turn.show_request('**'+label+'及之后改动的文件** · +'+str(report.get('insertions',0))+' −'
                       +str(report.get('deletions',0))+_literal('\n'.join(files)))
         choice=turn.request('回退','回到'+label+'之前？'+('只由命令改动的文件不会恢复。' if files else '没有可以恢复的文件修改。'+note),options)
         turn.check()
@@ -4185,10 +4209,14 @@ def _btw_beside(b,sid,rid,out,st,text,mid=''):
         key=(rid,'user',mid)
         if key in st.seen:return '该问题已处理，请重新发送。'
         _claim_input(st,key)
-        job=getattr(st.current,'job',None)
+        turn=st.current
+        job=getattr(turn,'job',None)
     if not text.strip():return _BTW_USAGE
     if not job or not job.session:return 'Claude Code 正在启动，请稍后再问。'
-    try:return _side_question(job,text,out.check if out else lambda:None,lambda:None)
+    def check():
+        if out:out.check()
+        if turn.cancel.is_set():raise Cancelled()
+    try:return _side_question(job,text,check,lambda:None)
     except Cancelled:raise Blocked('任务已停止，没有回答这个问题。') from None
 # END shared/checkpoints.py
 
@@ -4279,6 +4307,25 @@ def _retire_session(b,st,*,only_changed=False,preserve_cards=False):
             if preserve_cards:_require_replaceable(channel)
             del b.live_sessions[st]
     _close_channel(b,channel)
+
+
+_SESSION_TAKEN='另一个 WorkBuddy 任务正在使用这个会话，请在那个任务中继续。'
+
+def _session_taken(b,st,sid):
+    """Whether a process of another task works in this session. Called under guard."""
+    for other in list(getattr(b,'states',{}).values()):
+        if other is st or other.session!=sid:continue
+        channel,turn=getattr(b,'live_sessions',{}).get(other),other.current
+        if (channel and channel.session==sid and channel.alive() or turn and turn.thread.is_alive()
+                and sid in (getattr(other,'using',None),getattr(turn.job,'session',None))):return True
+    return False
+
+def _claim_session(b,st,sid):
+    # Two processes would write to one transcript. Tasks that were not loaded
+    # since the start of the bridge only meet here.
+    with b.guard:
+        if _session_taken(b,st,sid):raise Blocked(_SESSION_TAKEN+'发送 /cc-branch 可以在副本中继续。')
+        st.using=sid
 
 
 def _save_native_session(job):
@@ -5026,6 +5073,7 @@ class _NativeControl:
         turn.check()
         if self.native_tools and _scope(self.st,self.b)!=self.folder:
             raise Blocked('工作目录已改变，未启动 Claude Code。')
+        if self.resume and not self.fork_id:_claim_session(self.b,self.st,self.resume)
         if self._take_channel():return
         if getattr(turn,'activity_only',False):
             raise Blocked('后台连接已退出或启动条件已改变，未启动新会话。')
@@ -5264,11 +5312,11 @@ class _NativeControl:
         label=request.get('display_name')
         label=label if type(label) is str and label.strip() else name
         reason=request.get('decision_reason')
-        t.emit('**Claude Code 请求 '+_shapes(label)+'**'+(' · '+_shapes(reason) if type(reason) is str and reason else '')+view)
+        t.show_request('**Claude Code 请求 '+_shapes(label)+'**'+(' · '+_shapes(reason) if type(reason) is str and reason else '')+view)
         always=request.get('permission_suggestions')
         always=([row for row in always if isinstance(row,dict)] if isinstance(always,list)
                 and not request.get('suppress_always_allow_rule') else [])
-        if always and _always_label(always)==_ALWAYS_ABOVE:t.emit(_av_block(json.dumps(always,ensure_ascii=False,indent=2),'json'))
+        if always and _always_label(always)==_ALWAYS_ABOVE:t.show_request(_av_block(json.dumps(always,ensure_ascii=False,indent=2),'json'))
         title=('修改审批' if name in _FILES else '命令审批' if name in ('Bash','PowerShell') else '读取审批' if name in _READ else
                '子代理审批' if name in ('Task','Agent') else 'Skill 审批' if name=='Skill' else
                'MCP 审批' if name.startswith('mcp__') else '工具审批')
@@ -5438,11 +5486,14 @@ class _NativeControl:
     def _switch_mode(self):
         """Apply 「/plan」 or its end before the next message."""
         st=self.st
-        mode,st.next_mode=getattr(st,'next_mode',None),None
-        if not mode or mode==st.cli_mode:return
-        if mode=='plan':st.plan_from=st.cli_mode
-        self.rpc('set_permission_mode',mode=mode)
-        st.cli_mode=mode
+        change=mode=getattr(st,'next_mode',None)
+        # Only leaves plan mode. The session can have another mode by now.
+        if change==_PLAN_END:mode=(st.plan_from or 'default') if st.cli_mode=='plan' else None
+        if mode and mode!=st.cli_mode:
+            self.rpc('set_permission_mode',mode=mode)
+            if mode=='plan':st.plan_from=st.cli_mode
+            st.cli_mode=mode
+        st.next_mode=None
 
     def _mode_ok(self,mode):
         return self.native_tools and type(mode) is str or mode in ('default','manual','acceptEdits','auto','plan','dontAsk')
@@ -5509,12 +5560,12 @@ class _NativeControl:
                     owners=_user_message_ids(e) or self.additions.awaiting
                     prior=e.get('session_id')
                     fresh=e.get('new_conversation_id')
-                    bound=self.session or self.resume
+                    bound=self.session or self.fork_id or self.resume
                     if (len(owners)!=1 or not owners<=self.additions.awaiting
                             or getattr(self,'_reset_pending',False) or (bound and bound!=prior)):
                         _live_log(self.b,'invalid_native_receipt',task=self.label,kind=typ)
                         continue
-                    if (self.fork_id or not self.turn.desktop_proof
+                    if (not self.turn.desktop_proof
                             or not prior or not AcceptanceStore._valid_session(prior)
                             or not fresh or not AcceptanceStore._valid_session(fresh)):
                         raise Blocked('无法核对 Claude Code 的上下文重置事件。')
@@ -5693,6 +5744,13 @@ def _cc_slug(name):
     slug=name[1:].lower().replace(':','--')
     return slug if re.fullmatch('[a-z0-9][a-z0-9_-]{0,95}',slug) and slug!='wb' else ''
 
+def _cc_names(rows):
+    """The command behind each menu file. Names that differ only in case or in 「:」 share one."""
+    names={}
+    for name in rows:
+        if _cc_slug(name):names.setdefault(_cc_slug(name),name)
+    return names
+
 def _cc_template(name,text,hint):
     label=' · '.join(filter(None,('Claude Code',name+(' '+hint if hint else ''),text)))
     # Only a description. WorkBuddy must not read quotes or escapes into it.
@@ -5705,9 +5763,7 @@ _CC_FILE=re.compile('---\ndescription: "Claude Code · [^\n]*"\ndisable-model-in
 
 def _cc_write(root,pin,rows,*,user):
     """Make our cc-*.md files match the declared commands."""
-    wanted={}
-    for name,(text,hint,_) in rows.items():
-        if _cc_slug(name):wanted.setdefault('cc-'+_cc_slug(name)+'.md',_cc_template(name,text,hint))
+    wanted={'cc-'+slug+'.md':_cc_template(name,*rows[name][:2]) for slug,name in _cc_names(rows).items()}
     with _cc_directory(root,pin,user=user) as folder:
         for file in sorted({name for name in os.listdir(folder) if re.fullmatch(r'cc-.+\.md',name)}|set(wanted)):
             old,new=_cc_read(folder,file),wanted.get(file)
@@ -5749,26 +5805,31 @@ def _cc_failure(b,stage,exc):
     b.cc_notice='斜杠命令菜单未更新。'+reason+'。菜单保留原有内容，下次与 Claude Code 对话时会再更新。'
 
 
-def _cc_feed(b,commands):
+def _cc_feed(b,commands,*,asked=False):
     """Every list a CLI process reports: when it starts and when it changes.
 
     Called by the thread that reads the process. The menu is a convenience,
-    so nothing here may end the conversation.
+    so nothing here may end the conversation. Return whether the files match.
     """
     rows=_cc_rows(commands)
-    if not rows:return
+    if not rows:return False
     b.cc_rows=rows
     # The user's menu is shared by all projects.
     shared={name:row for name,row in rows.items() if not row[2]}
     with b.cc_lock:
-        if b.closed or not getattr(b,'store',None) or shared==b.cc_shown:return
+        if b.closed or not getattr(b,'store',None):return False
         try:
-            if _cc_setting(_cc_marker(b)) in (None,'off'):return
-            _cc_write(*_cc_profile(),shared,user=True)
-        except Exception as exc:_cc_failure(b,'write',exc)
-        else:
-            b.cc_shown=shared
-            b.cc_notice=''
+            # An explicit request also applies while the updates are off.
+            if not asked:
+                if _cc_setting(_cc_marker(b)) in (None,'off'):return False
+                if shared==b.cc_shown:return True
+            _cc_write(*_cc_profile(create=asked),shared,user=True)
+        except Exception as exc:
+            _cc_failure(b,'write',exc)
+            return False
+        b.cc_shown=shared
+        b.cc_notice=''
+        return True
 
 def _cc_global_catalog(t):
     # An empty folder has no project commands. The user's own are included.
@@ -5838,23 +5899,24 @@ def _cc_sync(t,msg):
         _cc_startup(b)
         return '已开启。菜单会按 Claude Code 的命令清单更新，发送「/wb 桥接状态」可查看进度。'
     t.enter_folder()
-    if not _real_active(st):return '这个任务没有使用本地文件夹，菜单已包含全部命令。'
     root,pin=_scope(st,b),st.pin
     # An initialize-only process submits no message and resumes no session.
     state=copy(st)
     state.session=None
     commands=_cc_probe(t,state,root)
-    _cc_feed(b,commands)
+    if not _cc_rows(commands):raise Blocked('Claude Code 没有返回命令清单，菜单未更新。')
+    note='已按 Claude Code 当前的清单更新 /cc- 菜单。' if _cc_feed(b,commands,asked=True) else b.cc_notice or '当前入口不更新 /cc- 菜单。'
+    if not _real_active(st):return note
     rows={name:row for name,row in _cc_rows(commands).items() if row[2]}
-    note='已按 Claude Code 当前的清单更新 /cc- 菜单。'
     if not rows and not any((root/'.codebuddy'/'commands').glob('cc-*.md')):return note+'这个项目没有专属命令。'
-    t.emit('**这个项目的专属命令**'+_literal('  '.join(rows) or '无'))
+    t.emit(note)
+    t.show_request('\n\n**这个项目的专属命令**'+_literal('  '.join(rows) or '无'))
     if not t.approval(_CC_SYNC,'让 '+str(root/'.codebuddy'/'commands')+' 中的 cc-*.md 与上方清单一致？这些文件可能被 Git 跟踪。'):return ''
     t.check()
     if st.pin!=pin or _scope(st,b)!=root:raise Blocked('项目已改变，未写入命令文件。')
     try:_cc_write(root,pin,rows,user=False)
     except (OSError,ValueError,RuntimeError):raise Blocked('无法写入项目命令目录，请检查目录权限和链接。') from None
-    return note+'项目专属命令已写入，共 '+str(len(rows))+' 个。'
+    return '项目专属命令已写入，共 '+str(len(rows))+' 个。'
 
 
 def _cc_listing(b):
@@ -5882,7 +5944,7 @@ def slash41_route(t,msg):
         if not _S41_NAME.fullmatch(name) or name=='/wb' or not re.fullmatch(r'(?:[ \t].*)?',msg[len(token):],re.S):
             return msg,'命令入口无效。需要参数时请发送「/名称 参数」。'
         # Only the menu writes 「--」 for the 「:」 of a plugin command.
-        name=next((n for n in t.bridge.cc_rows if ':' in n and _cc_slug(n)==name[1:]),name)
+        if name not in t.bridge.cc_rows:name=_cc_names(t.bridge.cc_rows).get(name[1:],name)
         msg=name+msg[len(token):]
     # A native message is one JSON frame even when a newline immediately
     # follows the name.
@@ -5898,6 +5960,8 @@ def _cc_native(t,msg):
     return name,re.sub(r'\A(?:\r\n|\s)','',msg[len(token):])
 
 
+_PLAN_END='leave'
+
 def _plan_mode(st,on):
     """Claude Code switches when the next message reaches its process."""
     if on:
@@ -5905,7 +5969,7 @@ def _plan_mode(st,on):
         return ('已进入计划模式，从下一条消息开始生效。Claude Code 完成计划后会请你确认。'
                 '发送「/wb 退出计划模式」可直接离开。')
     if st.next_mode!='plan' and st.cli_mode not in (None,'plan'):return '当前不在计划模式。'
-    st.next_mode=(st.plan_from or 'default') if st.cli_mode in (None,'plan') else None
+    st.next_mode=_PLAN_END if st.cli_mode in (None,'plan') else None
     return '已退出计划模式，从下一条消息开始生效。'
 
 
@@ -6125,6 +6189,7 @@ class Turn:
         self.background_prompt=None
         self.desktop_proof=False
         self.card_title=''
+        self.card_text=''  # What the card on display asks about.
         self.thread=threading.Thread(target=self.run,daemon=True)
 
     def check(self):
@@ -6210,8 +6275,15 @@ class Turn:
             pending=self.detached or self.front_card is not None or self.shown_tool is not None
             self.events.put(('buffer' if pending else 'text',text))
 
+    def show_request(self,text):
+        """Public text that belongs to the next card and returns with it."""
+        self.card_text+=text
+        self.emit(text)
+
     def request(self,title,summary,options,*,questions=None,details='',draft_labels=None):
         self.check()
+        # WorkBuddy returns each answer on a line that begins with its question.
+        summary=' '.join(summary.splitlines())
         job=self.job
         control=getattr(job,'waiting_on',None)
         if not self.can_ask:
@@ -6280,6 +6352,7 @@ class Turn:
                 return choice
         finally:
             self.answering,self.asked=self.waited(),None
+            self.card_text=''
             with self.st.io:
                 if self.wait is replies:
                     self.pending=None
@@ -6291,8 +6364,18 @@ class Turn:
         prior=self.pending
         if getattr(self,'draft',None):self.draft.confirm=None
         self.deferred_card=prior
-        preview=next((a[0] for _,a in self.st.done.values() if a[1] is prior),'')
-        _recover_stream(self,preview,prior)
+        # WorkBuddy has received the answer in front of it with the card.
+        _recover_stream(self,self.card_text,prior)
+
+    def reattach(self,rid,callid):
+        """Accept the answer to a card that arrived although its stream broke afterwards."""
+        # Called under st.io with a verified callback.
+        if (not self.recovering or self.rid!=rid or not self.waiting() or self.pending['id']!=callid
+                or getattr(self,'deferred_card',None) is self.pending):return False
+        self.events.skip_card(self.pending)
+        self.detached=False
+        if getattr(self.job,'waiting_on',None):self.shown_tool=self.pending
+        return True
 
     def stale_tool(self):
         return self.shown_tool is not None and (self.shown_tool is not self.pending or not self.waiting())
@@ -6382,8 +6465,6 @@ class Turn:
         if _cli_head(msg) in _CLI_RESETS and not self.desktop_proof:
             raise Blocked('无法核实本次 WorkBuddy 请求，原会话保留。')
         self.enter_folder()
-        # Whatever was to be continued, the user now wants an empty context.
-        if _cli_head(msg) in _CLI_RESETS:st.pending_fork=None
         if self.realtime:_rt_scope(st,b)
         self.front_enabled=bool((self.realtime or front or getattr(st,'front_auto',False))
             and self.can_ask and not self.detached and self.background_prompt is None
@@ -6794,10 +6875,17 @@ class One(_TaskHost):
                 # pending card is replayable; text must still be unread.
                 if not reading or answer[1]:return answer
             if key in state.seen or key in state.done:
-                if reading and proof:
+                # The client repeats a request whose reply stream broke. It
+                # continues with that reply. Nothing is submitted again.
+                if proof:
                     with state.io:
-                        retry=_retry_pickup(self,state,key,mark,out,special)
+                        retry=_retry_pickup(self,state,key,mark,out,special if role=='user' else '')
                         if retry is not None:return retry
+                        turn=state.current
+                        again=(turn and turn.detached and turn.recovering and (can_ask or not turn.can_ask)
+                               and getattr(turn,'pickup_request',None)==(key,mark))
+                        if again:turn.rid,turn.detached=rid,False
+                    if again:return self._read_reply(state,turn,key,mark,'',out,reading)
                 raise Blocked('操作已处理或已取消，请勿重复提交。')
             turn=state.current
             lead=''
@@ -6941,8 +7029,9 @@ class One(_TaskHost):
 
     def _tool_callback(self,state,turn,rid,callid,key,body,can_ask):
         lead=''
-        if getattr(turn,'detached',False):raise Blocked('请先发送「/wb 接回任务」，再处理审批。')
         with state.io:
+            if getattr(turn,'detached',False) and not turn.reattach(rid,callid):
+                raise Blocked('请先发送「/wb 接回任务」，再处理审批。')
             shown=getattr(turn,'shown_tool',None)
             expected=shown or getattr(turn,'pending',None)
             if not expected or turn.rid!=rid or expected['id']!=callid:
@@ -6977,7 +7066,7 @@ class One(_TaskHost):
         return lead
 
     def _read_reply(self,state,turn,key,mark,lead,out,reading):
-        turn.pickup_request=(key,mark) if reading else None
+        turn.pickup_request=(key,mark)
         parts=[lead] if lead else []
         try:
             if lead and out:out.emit(lead)

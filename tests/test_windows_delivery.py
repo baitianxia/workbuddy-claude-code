@@ -357,6 +357,65 @@ class Delivery(unittest.TestCase):
                     self.assertEqual(self.completion(pickup, stream=stream, rid=uuid4().hex), ('native-result', []))
                     self.assertEqual(calls, ['ordinary', 'ask', '甲'])
 
+    def ask(self, turn):
+        self.chosen.append(turn.prompt)
+        turn.emit('先说明一下。')
+        # Like a native request, which outlives the stream that showed it.
+        turn.job = SimpleNamespace(waiting_on='q', guard=threading.Lock(), withdrawn=set(), session=None, native_result_received=False)
+        self.chosen.append(turn.request('Claude 提问', '请选择', [('甲','a'), ('乙','b')]))
+        turn.job.waiting_on = None
+        return self.complete_turn(turn, 'native-result')
+
+    def reply(self, prompt, card, choice='甲'):
+        title = json.loads(card['function']['arguments'])['questions'][0]['question']
+        return [*prompt, dict(role='assistant', tool_calls=[card]), dict(role='tool', tool_call_id=card['id'], content=f' · {title} → {choice}')]
+
+    def test_a_repeated_request_continues_with_its_own_broken_reply(self):
+        prompt = [dict(role='user', content='ask')]
+        with patch.object(engine.Turn, 'execute', lambda turn: self.ask(turn)):
+            for broken in ('说明'.encode(), b'tool_calls', b'[DONE]'):
+                with self.subTest(broken=broken):
+                    self.chosen = []
+                    rid, mid = uuid4().hex, uuid4().hex
+                    self.post(messages=prompt, rid=rid, mid=mid, fail=broken)
+                    # Another message does not take it over.
+                    self.assertIn('待接回', self.post('other'))
+                    self.assertIn('已处理', self.post('changed', rid=rid, mid=mid))
+                    text, (card,) = self.completion(prompt, stream=True, rid=rid, mid=mid)
+                    self.assertEqual(text, '先说明一下。')
+                    answer = self.reply(prompt, card)
+                    self.post(messages=answer, rid=rid, fail=b'native-result')
+                    self.assertEqual(self.completion(answer, stream=True, rid=rid), ('native-result', []))
+                    self.assertIn('已处理', self.post(messages=answer, rid=rid))
+                    self.assertEqual(self.chosen, ['ask', '甲'])
+
+    def test_a_card_that_arrived_can_be_answered_after_its_stream_broke(self):
+        self.chosen, prompt, rid = [], [dict(role='user', content='ask')], uuid4().hex
+        with patch.object(engine.Turn, 'execute', lambda turn: self.ask(turn)):
+            self.post(messages=prompt, rid=rid, fail=b'[DONE]')
+            turn = self.state.current
+            self.assertTrue(turn.detached)
+            card = turn.pending
+            self.assertIn('接回任务', self.post(messages=self.reply(prompt, dict(card, id='call_other')), rid=rid))
+            self.assertEqual(self.completion(self.reply(prompt, card), stream=True, rid=rid), ('native-result', []))
+        self.assertEqual(self.chosen, ['ask', '甲'])
+
+    def test_an_unusable_answer_returns_the_card_without_the_text_before_it(self):
+        self.chosen, prompt, rid = [], [dict(role='user', content='ask')], uuid4().hex
+        with patch.object(engine.Turn, 'execute', lambda turn: self.ask(turn)):
+            text, (card,) = self.completion(prompt, stream=True, rid=rid)
+            self.assertEqual(text, '先说明一下。')
+            lost = self.reply(prompt, card)
+            lost[-1]['content'] = '无法识别'
+            self.assertIn('接回任务', self.post(messages=lost, rid=rid))
+            self.assertIn('已处理', self.post(messages=self.reply(prompt, card), rid=rid))
+            rid = uuid4().hex
+            text, (again,) = self.completion([dict(role='user', content='/wb 接回任务')], stream=True, rid=rid)
+            self.assertEqual(text, '')
+            self.assertNotEqual(again['id'], card['id'])
+            self.assertEqual(self.completion(self.reply(prompt, again, '乙'), stream=True, rid=rid), ('native-result', []))
+        self.assertEqual(self.chosen, ['ask', '乙'])
+
     def test_new_request_does_not_cancel_an_existing_live_turn(self):
         old = self.state.current = engine.Turn(self.one, self.state, 'old', 'first', True)
         old.thread = Mock()

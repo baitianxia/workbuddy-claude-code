@@ -90,10 +90,17 @@ class One(_TaskHost):
                 # pending card is replayable; text must still be unread.
                 if not reading or answer[1]:return answer
             if key in state.seen or key in state.done:
-                if reading and proof:
+                # The client repeats a request whose reply stream broke. It
+                # continues with that reply. Nothing is submitted again.
+                if proof:
                     with state.io:
-                        retry=_retry_pickup(self,state,key,mark,out,special)
+                        retry=_retry_pickup(self,state,key,mark,out,special if role=='user' else '')
                         if retry is not None:return retry
+                        turn=state.current
+                        again=(turn and turn.detached and turn.recovering and (can_ask or not turn.can_ask)
+                               and getattr(turn,'pickup_request',None)==(key,mark))
+                        if again:turn.rid,turn.detached=rid,False
+                    if again:return self._read_reply(state,turn,key,mark,'',out,reading)
                 raise Blocked('操作已处理或已取消，请勿重复提交。')
             turn=state.current
             lead=''
@@ -237,8 +244,9 @@ class One(_TaskHost):
 
     def _tool_callback(self,state,turn,rid,callid,key,body,can_ask):
         lead=''
-        if getattr(turn,'detached',False):raise Blocked('请先发送「/wb 接回任务」，再处理审批。')
         with state.io:
+            if getattr(turn,'detached',False) and not turn.reattach(rid,callid):
+                raise Blocked('请先发送「/wb 接回任务」，再处理审批。')
             shown=getattr(turn,'shown_tool',None)
             expected=shown or getattr(turn,'pending',None)
             if not expected or turn.rid!=rid or expected['id']!=callid:
@@ -273,7 +281,7 @@ class One(_TaskHost):
         return lead
 
     def _read_reply(self,state,turn,key,mark,lead,out,reading):
-        turn.pickup_request=(key,mark) if reading else None
+        turn.pickup_request=(key,mark)
         parts=[lead] if lead else []
         try:
             if lead and out:out.emit(lead)

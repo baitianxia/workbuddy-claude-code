@@ -30,6 +30,13 @@ def _cc_slug(name):
     slug=name[1:].lower().replace(':','--')
     return slug if re.fullmatch('[a-z0-9][a-z0-9_-]{0,95}',slug) and slug!='wb' else ''
 
+def _cc_names(rows):
+    """The command behind each menu file. Names that differ only in case or in 「:」 share one."""
+    names={}
+    for name in rows:
+        if _cc_slug(name):names.setdefault(_cc_slug(name),name)
+    return names
+
 def _cc_template(name,text,hint):
     label=' · '.join(filter(None,('Claude Code',name+(' '+hint if hint else ''),text)))
     # Only a description. WorkBuddy must not read quotes or escapes into it.
@@ -42,9 +49,7 @@ _CC_FILE=re.compile('---\ndescription: "Claude Code · [^\n]*"\ndisable-model-in
 
 def _cc_write(root,pin,rows,*,user):
     """Make our cc-*.md files match the declared commands."""
-    wanted={}
-    for name,(text,hint,_) in rows.items():
-        if _cc_slug(name):wanted.setdefault('cc-'+_cc_slug(name)+'.md',_cc_template(name,text,hint))
+    wanted={'cc-'+slug+'.md':_cc_template(name,*rows[name][:2]) for slug,name in _cc_names(rows).items()}
     with _cc_directory(root,pin,user=user) as folder:
         for file in sorted({name for name in os.listdir(folder) if re.fullmatch(r'cc-.+\.md',name)}|set(wanted)):
             old,new=_cc_read(folder,file),wanted.get(file)
@@ -86,26 +91,31 @@ def _cc_failure(b,stage,exc):
     b.cc_notice='斜杠命令菜单未更新。'+reason+'。菜单保留原有内容，下次与 Claude Code 对话时会再更新。'
 
 
-def _cc_feed(b,commands):
+def _cc_feed(b,commands,*,asked=False):
     """Every list a CLI process reports: when it starts and when it changes.
 
     Called by the thread that reads the process. The menu is a convenience,
-    so nothing here may end the conversation.
+    so nothing here may end the conversation. Return whether the files match.
     """
     rows=_cc_rows(commands)
-    if not rows:return
+    if not rows:return False
     b.cc_rows=rows
     # The user's menu is shared by all projects.
     shared={name:row for name,row in rows.items() if not row[2]}
     with b.cc_lock:
-        if b.closed or not getattr(b,'store',None) or shared==b.cc_shown:return
+        if b.closed or not getattr(b,'store',None):return False
         try:
-            if _cc_setting(_cc_marker(b)) in (None,'off'):return
-            _cc_write(*_cc_profile(),shared,user=True)
-        except Exception as exc:_cc_failure(b,'write',exc)
-        else:
-            b.cc_shown=shared
-            b.cc_notice=''
+            # An explicit request also applies while the updates are off.
+            if not asked:
+                if _cc_setting(_cc_marker(b)) in (None,'off'):return False
+                if shared==b.cc_shown:return True
+            _cc_write(*_cc_profile(create=asked),shared,user=True)
+        except Exception as exc:
+            _cc_failure(b,'write',exc)
+            return False
+        b.cc_shown=shared
+        b.cc_notice=''
+        return True
 
 def _cc_global_catalog(t):
     # An empty folder has no project commands. The user's own are included.
@@ -175,23 +185,24 @@ def _cc_sync(t,msg):
         _cc_startup(b)
         return '已开启。菜单会按 Claude Code 的命令清单更新，发送「/wb 桥接状态」可查看进度。'
     t.enter_folder()
-    if not _real_active(st):return '这个任务没有使用本地文件夹，菜单已包含全部命令。'
     root,pin=_scope(st,b),st.pin
     # An initialize-only process submits no message and resumes no session.
     state=copy(st)
     state.session=None
     commands=_cc_probe(t,state,root)
-    _cc_feed(b,commands)
+    if not _cc_rows(commands):raise Blocked('Claude Code 没有返回命令清单，菜单未更新。')
+    note='已按 Claude Code 当前的清单更新 /cc- 菜单。' if _cc_feed(b,commands,asked=True) else b.cc_notice or '当前入口不更新 /cc- 菜单。'
+    if not _real_active(st):return note
     rows={name:row for name,row in _cc_rows(commands).items() if row[2]}
-    note='已按 Claude Code 当前的清单更新 /cc- 菜单。'
     if not rows and not any((root/'.codebuddy'/'commands').glob('cc-*.md')):return note+'这个项目没有专属命令。'
-    t.emit('**这个项目的专属命令**'+_literal('  '.join(rows) or '无'))
+    t.emit(note)
+    t.show_request('\n\n**这个项目的专属命令**'+_literal('  '.join(rows) or '无'))
     if not t.approval(_CC_SYNC,'让 '+str(root/'.codebuddy'/'commands')+' 中的 cc-*.md 与上方清单一致？这些文件可能被 Git 跟踪。'):return ''
     t.check()
     if st.pin!=pin or _scope(st,b)!=root:raise Blocked('项目已改变，未写入命令文件。')
     try:_cc_write(root,pin,rows,user=False)
     except (OSError,ValueError,RuntimeError):raise Blocked('无法写入项目命令目录，请检查目录权限和链接。') from None
-    return note+'项目专属命令已写入，共 '+str(len(rows))+' 个。'
+    return '项目专属命令已写入，共 '+str(len(rows))+' 个。'
 
 
 def _cc_listing(b):
@@ -219,7 +230,7 @@ def slash41_route(t,msg):
         if not _S41_NAME.fullmatch(name) or name=='/wb' or not re.fullmatch(r'(?:[ \t].*)?',msg[len(token):],re.S):
             return msg,'命令入口无效。需要参数时请发送「/名称 参数」。'
         # Only the menu writes 「--」 for the 「:」 of a plugin command.
-        name=next((n for n in t.bridge.cc_rows if ':' in n and _cc_slug(n)==name[1:]),name)
+        if name not in t.bridge.cc_rows:name=_cc_names(t.bridge.cc_rows).get(name[1:],name)
         msg=name+msg[len(token):]
     # A native message is one JSON frame even when a newline immediately
     # follows the name.
@@ -235,6 +246,8 @@ def _cc_native(t,msg):
     return name,re.sub(r'\A(?:\r\n|\s)','',msg[len(token):])
 
 
+_PLAN_END='leave'
+
 def _plan_mode(st,on):
     """Claude Code switches when the next message reaches its process."""
     if on:
@@ -242,7 +255,7 @@ def _plan_mode(st,on):
         return ('已进入计划模式，从下一条消息开始生效。Claude Code 完成计划后会请你确认。'
                 '发送「/wb 退出计划模式」可直接离开。')
     if st.next_mode!='plan' and st.cli_mode not in (None,'plan'):return '当前不在计划模式。'
-    st.next_mode=(st.plan_from or 'default') if st.cli_mode in (None,'plan') else None
+    st.next_mode=_PLAN_END if st.cli_mode in (None,'plan') else None
     return '已退出计划模式，从下一条消息开始生效。'
 
 

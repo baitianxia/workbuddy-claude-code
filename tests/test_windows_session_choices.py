@@ -76,10 +76,18 @@ class SessionChoices(unittest.TestCase):
     def test_a_reset_replaces_a_branch_that_was_not_yet_begun(self):
         source = self.main().stem
         self.assertIn('已从当前位置分支', self.chat('/cc-branch 试验'))
+        fork = [source, None, '试验']
+        # Until Claude Code has reset it, the branch is still to come.
+        with patch.object(branches.winproc, 'spawn', side_effect=OSError()):
+            self.assertIn('未完成', self.chat('/cc-clear'))
+        self.assertEqual((self.a.session, self.a.pending_fork), (source, fork))
+        with patch.object(engine, '_native_reset', side_effect=engine.Blocked('重置未完成')):
+            self.assertIn('重置未完成', self.chat('/cc-clear'))
+        self.assertEqual((self.a.session, self.a.pending_fork), (source, fork))
         self.assertIn(engine._RESET_DONE, self.chat('/cc-clear'))
         fresh = self.a.session
         self.assertNotEqual(fresh, source)
-        self.assertNotIn('--fork-session', self.spawn.call_args.args[0])
+        self.assertIn('--fork-session', self.spawn.call_args.args[0])
         self.reload()
         self.assertEqual((self.a.session, self.a.pending_fork), (fresh, None))
 

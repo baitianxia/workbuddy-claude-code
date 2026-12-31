@@ -137,7 +137,8 @@ class NativeEvents:
                 # Request, parameters and outcome share a single row. Tools of
                 # one message then keep the order in which they returned.
                 pending=self._pending_tools.pop(key[1],[])
-                params=self._tools41[key[1]].get('args','') if pending else ''
+                # A failure is shown on its own, away from an earlier request row.
+                params=self._tools41[key[1]].get('args','') if pending or error else ''
                 if params:
                     label,separator,preview=text.partition('\n\n')
                     text=label+' · '+params+separator+preview

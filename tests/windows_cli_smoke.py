@@ -620,6 +620,14 @@ def workspaces(engine, bridge, home, launched, requests, *, preauthorized=False,
                     result,card = send(headers,body)
                     assert '已切换到会话' in result and st.session==copy, result
                     print('OK: a side question left the conversation alone, a named copy and its original are both in /resume')
+                    quoted = '[Request interrupted by user] '+SECOND
+                    result,card = followup(quoted)
+                    assert not card and ANSWER2 in result, result
+                    points = engine._hist_turns(SimpleNamespace(st=st, bridge=bridge, check=lambda: None))
+                    assert [p.text for p in points][-1].startswith('[Request interrupted') and [p.number for p in points] == [1, 2, 3], points
+                    assert '已从当前位置分支' in followup('/cc-branch')[0]
+                    assert followup('/cc-clear')[0]==engine._RESET_DONE and st.session not in (main, copy) and not st.pending_fork
+                    print('OK: a quoted notice is a turn of its own, and /clear replaces a branch that was not yet begun')
                 before = len(launched)
         assert len(session_ids)==len(cases)
         if project_settings:

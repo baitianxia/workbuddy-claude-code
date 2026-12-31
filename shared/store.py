@@ -19,6 +19,7 @@ class State:
         self.pending_fork=None
         # What the CLI last reported, and a change it makes with the next message.
         self.cli_mode=self.next_mode=self.plan_from=None
+        self.using=None  # The session its last process was started for.
 
     def restore(self,b,obj):
         self.session=obj['cli']

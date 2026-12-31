@@ -1,4 +1,4 @@
-﻿WorkBuddy × Claude Code    Windows 试用版 94
+﻿WorkBuddy × Claude Code    Windows 试用版 95
 适用 Windows 10 / 11 x64，在个人电脑上用普通用户账号运行，无需 WSL。
 本包只含脚本和中文面板，不含模型、登录凭据或会话记录。
 
@@ -14,7 +14,7 @@ WorkBuddy 负责输入和显示，Claude Code 负责回答、执行工具和管�
    没有 64 位 Python 3.12 以上版本（含 Tcl/Tk）时，会先用英文询问能否通过 WinGet 安装 Python 3.13。也可以自己安装官方 Python。
    安装器检查 Git for Windows 和 Claude Code，支持原生、WinGet 和 npm 全局安装。没有找到时选 1 指定已有的 claude.exe，或选 2 重新扫描。不要选择 Claude 桌面应用。
    安装和连接自检只检查本机程序与接口，不发送推理请求。
-3. 面板显示「就绪」、版本 WB-LIVE-94-WIN 和端口 18468 后，再配置 WorkBuddy。
+3. 面板显示「就绪」、版本 WB-LIVE-95-WIN 和端口 18468 后，再配置 WorkBuddy。
 4. 在 WorkBuddy 的模型设置中添加自定义模型。不同版本的字段名称略有差异。
    协议       OpenAI 兼容 Chat Completions
    接口地址   http://127.0.0.1:18468/v1/chat/completions

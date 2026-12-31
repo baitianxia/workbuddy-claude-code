@@ -29,6 +29,8 @@ class Turn:
         if time.monotonic()>self.deadline:raise AssertionError('stalled fixture')
         if self.cancel.is_set():raise m.Cancelled()
 
+    def show_request(self,text):self.emit(text)
+
     def resume_thinking(self):pass
 
     def end_thinking(self):pass
@@ -71,7 +73,7 @@ class Runtime(unittest.TestCase):
         self.sample.write_text('before')
         temp=self.root/'bridge/work/live/state'
         temp.mkdir(mode=0o700,parents=True)
-        self.bridge=SimpleNamespace(temp=temp,claude=str(cli),model='qwen2.5:14b',port=18468,live=False,store=None)
+        self.bridge=SimpleNamespace(temp=temp,claude=str(cli),model='qwen2.5:14b',port=18468,live=False,store=None,guard=threading.Lock())
         self.addCleanup(setattr,m,'REAL_HOME',m.REAL_HOME)
         m.REAL_HOME=self.root/'fake-home'
         self.st=m.State(self.bridge,str(self.repo))

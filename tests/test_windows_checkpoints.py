@@ -89,7 +89,7 @@ class Rewind(unittest.TestCase):
                 self.assertEqual(self.cards(), [['第 3 轮 · 改 b', old, '第 1 轮 · 你好', '取消'], ['恢复文件和对话','只恢复对话','只恢复文件','取消']])
                 self.assertEqual(self.restored(), files)
                 self.assertEqual([call.args[1:3] for call in self.jump.call_args_list], [(self.sid, [self.sid, before, ''])]*talk)
-        shown = self.turn.emit.call_args_list[0].args[0]
+        shown = self.turn.show_request.call_args.args[0]
         for part in ('第 2 轮', '+3 −1', *CHANGED['filesChanged']):
             self.assertIn(part, shown)
 
@@ -104,19 +104,41 @@ class Rewind(unittest.TestCase):
         self.state.pending_fork, self.tip = None, before[2]
         later = self.say('换个办法')
         self.assertEqual([(turn.number, turn.uid) for turn in self.turns()], [(1, self.first), (2, self.old), (3, later)])
-        # What came before a compaction is no longer part of it.
-        self.tip = None
-        self.row('system', subtype='compact_boundary')
+        # What came before a compaction only counts.
+        kept, self.tip = self.tip, None
+        self.row('system', subtype='compact_boundary', logicalParentUuid=kept)
         summary = self.row('user', 'This session is being continued', isCompactSummary=True)
         self.row('user', '<local-command-caveat>x', isMeta=True)
         self.row('user', '<command-name>/compact</command-name>')
         self.row('user', '<local-command-stdout>Compacted</local-command-stdout>')
         after = self.say('接着')
-        self.assertEqual([turn.uid for turn in self.turns()], [after])
+        self.assertEqual([(turn.number, turn.uid) for turn in self.turns()], [(4, after)])
+        self.assertIn('压缩上下文之前', self.act(which='3'))
+        self.assertIn('没有这一轮', self.act(which='5'))
         self.assertNotIn(self.turns()[0].before, (None, summary))
         self.state.pending_fork = [self.sid, str(uuid4()), '']
         with self.assertRaisesRegex(engine.Blocked, '没有找到'):
             self.turns()
+
+    def test_a_message_is_a_turn_whatever_it_looks_like(self):
+        texts = ['[Request interrupted by user]', '[Request interrupted by user] 是什么意思？', '<task-notification>x</task-notification>',
+                 '<bash-input>ls</bash-input>', '<local-command-stdout>x</local-command-stdout> 怎么解析',
+                 '<command-name>/context</command-name>', '<system-reminder>x</system-reminder>']
+        for i, text in enumerate(texts):
+            self.row('user', text, promptSource=('sdk', 'typed')[i % 2], **({'origin': dict(kind='human')} if i % 2 else {}))
+            self.row('assistant', [dict(type='text', text='好')])
+        for source, origin in (('system', None), (None, 'task-notification'), ('sdk', 'channel')):
+            self.row('user', '不是用户发送的', **{k: v for k, v in dict(promptSource=source, origin=origin and dict(kind=origin)).items() if v})
+        turns = self.turns()[3:]
+        self.assertEqual([turn.number for turn in turns], list(range(4, 4+len(texts))))
+        self.assertEqual([turn.text for turn in turns], [engine._hist_short(text) for text in texts])
+        # A command can have more parts than its name and arguments.
+        self.row('user', '<command-message>x</command-message>\n<command-name>/mine</command-name>\n<skill-format>true</skill-format>')
+        self.assertEqual(self.turns()[-1].text, '/mine')
+        # In a record without a source, only a whole notice is one.
+        self.row('user', '[Request interrupted by user] 是什么意思？')
+        self.row('user', '<bash-stdout>x</bash-stdout> 怎么解析')
+        self.assertEqual(len(self.turns()), len(texts)+6)
 
     def test_only_what_the_user_sent_is_a_turn(self):
         self.row('user', [dict(type='tool_result', content='x')])
@@ -135,6 +157,9 @@ class Rewind(unittest.TestCase):
         turns = self.turns()[3:]
         self.assertEqual([turn.text for turn in turns[:2]], ['/context', '/mine 参数 <b>'])
         self.assertRegex(turns[2].text, r'^图片 · \d\d:\d\d:05$')
+        self.row('user', '<bash-input>git status</bash-input>')
+        self.row('user', '<bash-stdout>x</bash-stdout><bash-stderr></bash-stderr>')
+        self.assertEqual([turn.text for turn in self.turns()[6:]], ['! git status'])
         # The note in front of a command goes with the command.
         self.assertEqual([turn.before for turn in turns[:2]], [last, shown])
         # After a reset there is nothing to go back to.

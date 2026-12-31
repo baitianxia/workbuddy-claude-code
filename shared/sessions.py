@@ -86,6 +86,25 @@ def _retire_session(b,st,*,only_changed=False,preserve_cards=False):
     _close_channel(b,channel)
 
 
+_SESSION_TAKEN='另一个 WorkBuddy 任务正在使用这个会话，请在那个任务中继续。'
+
+def _session_taken(b,st,sid):
+    """Whether a process of another task works in this session. Called under guard."""
+    for other in list(getattr(b,'states',{}).values()):
+        if other is st or other.session!=sid:continue
+        channel,turn=getattr(b,'live_sessions',{}).get(other),other.current
+        if (channel and channel.session==sid and channel.alive() or turn and turn.thread.is_alive()
+                and sid in (getattr(other,'using',None),getattr(turn.job,'session',None))):return True
+    return False
+
+def _claim_session(b,st,sid):
+    # Two processes would write to one transcript. Tasks that were not loaded
+    # since the start of the bridge only meet here.
+    with b.guard:
+        if _session_taken(b,st,sid):raise Blocked(_SESSION_TAKEN+'发送 /cc-branch 可以在副本中继续。')
+        st.using=sid
+
+
 def _save_native_session(job):
     # The CLI already owns this verified session. An I/O error cannot undo
     # init or a successful /clear. Identity and permission errors still fail.

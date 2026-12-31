@@ -301,7 +301,6 @@ class Background(unittest.TestCase):
         self.assertFalse(turn.cancel.is_set())
         card=turn.pending
         self.assertTrue(card)
-        self.assertIn('接回',self.f.exchange(self.s,prior,card=card)[0])
         self.assertNotIn('pwd',self.chat('/wb 接回任务',client='unknown')[0])
         self.assertFalse(self.rows('response'))
         body,q=self.send('/wb 接回任务')

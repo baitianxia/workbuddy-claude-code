@@ -40,6 +40,7 @@ class _NativeControl:
         turn.check()
         if self.native_tools and _scope(self.st,self.b)!=self.folder:
             raise Blocked('工作目录已改变，未启动 Claude Code。')
+        if self.resume and not self.fork_id:_claim_session(self.b,self.st,self.resume)
         if self._take_channel():return
         if getattr(turn,'activity_only',False):
             raise Blocked('后台连接已退出或启动条件已改变，未启动新会话。')
@@ -278,11 +279,11 @@ class _NativeControl:
         label=request.get('display_name')
         label=label if type(label) is str and label.strip() else name
         reason=request.get('decision_reason')
-        t.emit('**Claude Code 请求 '+_shapes(label)+'**'+(' · '+_shapes(reason) if type(reason) is str and reason else '')+view)
+        t.show_request('**Claude Code 请求 '+_shapes(label)+'**'+(' · '+_shapes(reason) if type(reason) is str and reason else '')+view)
         always=request.get('permission_suggestions')
         always=([row for row in always if isinstance(row,dict)] if isinstance(always,list)
                 and not request.get('suppress_always_allow_rule') else [])
-        if always and _always_label(always)==_ALWAYS_ABOVE:t.emit(_av_block(json.dumps(always,ensure_ascii=False,indent=2),'json'))
+        if always and _always_label(always)==_ALWAYS_ABOVE:t.show_request(_av_block(json.dumps(always,ensure_ascii=False,indent=2),'json'))
         title=('修改审批' if name in _FILES else '命令审批' if name in ('Bash','PowerShell') else '读取审批' if name in _READ else
                '子代理审批' if name in ('Task','Agent') else 'Skill 审批' if name=='Skill' else
                'MCP 审批' if name.startswith('mcp__') else '工具审批')
@@ -452,11 +453,14 @@ class _NativeControl:
     def _switch_mode(self):
         """Apply 「/plan」 or its end before the next message."""
         st=self.st
-        mode,st.next_mode=getattr(st,'next_mode',None),None
-        if not mode or mode==st.cli_mode:return
-        if mode=='plan':st.plan_from=st.cli_mode
-        self.rpc('set_permission_mode',mode=mode)
-        st.cli_mode=mode
+        change=mode=getattr(st,'next_mode',None)
+        # Only leaves plan mode. The session can have another mode by now.
+        if change==_PLAN_END:mode=(st.plan_from or 'default') if st.cli_mode=='plan' else None
+        if mode and mode!=st.cli_mode:
+            self.rpc('set_permission_mode',mode=mode)
+            if mode=='plan':st.plan_from=st.cli_mode
+            st.cli_mode=mode
+        st.next_mode=None
 
     def _mode_ok(self,mode):
         return self.native_tools and type(mode) is str or mode in ('default','manual','acceptEdits','auto','plan','dontAsk')
@@ -523,12 +527,12 @@ class _NativeControl:
                     owners=_user_message_ids(e) or self.additions.awaiting
                     prior=e.get('session_id')
                     fresh=e.get('new_conversation_id')
-                    bound=self.session or self.resume
+                    bound=self.session or self.fork_id or self.resume
                     if (len(owners)!=1 or not owners<=self.additions.awaiting
                             or getattr(self,'_reset_pending',False) or (bound and bound!=prior)):
                         _live_log(self.b,'invalid_native_receipt',task=self.label,kind=typ)
                         continue
-                    if (self.fork_id or not self.turn.desktop_proof
+                    if (not self.turn.desktop_proof
                             or not prior or not AcceptanceStore._valid_session(prior)
                             or not fresh or not AcceptanceStore._valid_session(fresh)):
                         raise Blocked('无法核对 Claude Code 的上下文重置事件。')

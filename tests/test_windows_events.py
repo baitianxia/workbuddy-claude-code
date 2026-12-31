@@ -225,6 +225,14 @@ class NativeReplies(unittest.TestCase):
         self.assertNotIn('safe-output',text)
         self.assertNotIn('参数 #',text)
         self.assertEqual(cached,'')
+        # A tool that needed an approval was reported before its card.
+        lines, rows = [], []
+        channel = SimpleNamespace(emit=lines.append, progress=rows.append, check=lambda: None, group_progress=True)
+        events = engine.NativeEvents(channel)
+        events.feed(dict(type='control_request', request=dict(subtype='can_use_tool', tool_use_id='a', tool_name='Bash', input={'command':'make test'})))
+        self.assertIn('make test', ''.join(rows))
+        events._result(dict(tool_use_id='a', is_error=True, content='Exit code 2\nfailed'))
+        self.assertRegex(''.join(lines), r'`Bash` 未完成 · 退出码 2 · .* · `make test`\n\n')
         self.assertFalse(replay)
 
     def test_background_task_numbers_match_details_through_late_progress(self):

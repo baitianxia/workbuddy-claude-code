@@ -73,6 +73,12 @@ class _ReplyQueue(queue.Queue):
                            for kind,value in self.queue if kind in ('buffer','text','failures'))
             except (OSError,ValueError):return True  # Report it when it is read.
 
+    def skip_card(self,question):
+        # WorkBuddy has the card, and so everything in front of it.
+        with self.mutex:
+            place=next((i for i,item in enumerate(self.queue) if item[0]=='question' and item[1] is question),-1)
+            for _ in range(place+1):self.queue.popleft()
+
     def restore(self,text,question):
         with self.not_empty:
             if question:self.queue.appendleft(('question',question))

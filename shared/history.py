@@ -2,10 +2,12 @@ import datetime
 
 # Sessions and turns come from the transcripts that Claude Code itself keeps.
 _HISTORY_GONE='没有找到这个会话的记录。'
-_HIST_COMMAND=re.compile(r'\s*(?:<command-message>[^<]*</command-message>\s*)?<command-name>([^<]+)</command-name>')
-_HIST_ARGS=re.compile(r'<command-args>(.*?)</command-args>',re.S)
-# Written by Claude Code in the user's name: command output and notices.
-_HIST_NOTICE=re.compile(r'\s*(?:<(?:local-command-|bash-|task-notification|system-reminder)|\[Request interrupted by user)')
+# What Claude Code itself writes in the user's name.
+_HIST_COMMAND=re.compile(r'\s*(?:<command-message>[^<]*</command-message>\s*)?<command-name>([^<]+)</command-name>\s*'
+                         r'(?:<command-message>[^<]*</command-message>\s*)?(?:<command-args>(.*)</command-args>\s*)?',re.S)
+_HIST_SHELL=re.compile(r'\s*<bash-input>(.*)</bash-input>\s*',re.S)
+_HIST_TAGS='(?:local-command-[a-z]+|bash-[a-z]+|task-notification|system-reminder)'
+_HIST_NOTICE=re.compile(r'\s*(?:<'+_HIST_TAGS+r'[ >].*</'+_HIST_TAGS+r'>|\[Request interrupted by user(?: for tool use)?\])\s*',re.S)
 
 def _hist_content(row):
     message=row.get('message')
@@ -19,10 +21,15 @@ def _hist_said(row):
         blocks=[block for block in content if isinstance(block,dict)]
         if any(block.get('type')=='tool_result' for block in blocks):return None
         content=' '.join(str(block.get('text') or '') for block in blocks)
-    if not isinstance(content,str) or _HIST_NOTICE.match(content):return None
-    if command:=_HIST_COMMAND.match(content):
-        args=_HIST_ARGS.search(content,command.end())
-        content=command[1]+' '+(args[1] if args else '')
+    if not isinstance(content,str):return None
+    source,origin=row.get('promptSource'),row.get('origin')
+    kind=origin.get('kind') if isinstance(origin,dict) else None
+    if source or kind:
+        # Claude Code says where it came from. The text can be anything.
+        if source=='system' or kind not in (None,'human'):return None
+    elif command:=_HIST_COMMAND.match(content):content=command[1]+' '+(command[2] or '')
+    elif command:=_HIST_SHELL.fullmatch(content):content='! '+command[1]
+    elif _HIST_NOTICE.fullmatch(content):return None
     return ' '.join(_shapes(content).split())
 
 def _hist_short(text):
@@ -86,7 +93,7 @@ def _hist_name(turn,path):
             if row.get('type')=='custom-title':title=str(row.get('customTitle') or '') or title
             elif row.get('type')=='ai-title':made=str(row.get('aiTitle') or '') or made
             elif not first and (said:=_hist_said(row)):
-                if said.startswith('/'):command=command or ('' if said in _CLI_RESETS else said)
+                if said.startswith('/'):command=command or ('' if _cli_head(said) in _CLI_RESETS else said)
                 else:first=said
     except OSError:pass
     return _hist_short(' '.join(_shapes(title or made or first or command or '空会话').split()))
@@ -124,7 +131,8 @@ def _hist_turns(turn):
     """The messages that led to the current position, oldest first.
 
     Each names the message before it, where the conversation can continue
-    without it. That is None for the first one.
+    without it. That is None for the first one. Claude Code cannot return to
+    what it has compacted, so those turns only count.
     """
     s=turn.st
     source,at,_=s.pending_fork or (s.session,None,'')
@@ -138,21 +146,24 @@ def _hist_turns(turn):
         point=(row.get('type') in ('user','assistant','system')
                and not (isinstance(content,str) and content.startswith('<local-command-caveat')))
         node=rows[uid]=dict(uid=uid,kind=row['type'],said=_hist_said(row),point=point,
-                            when=row.get('timestamp'),parent=rows.get(row.get('parentUuid')))
+                            when=row.get('timestamp'),parent=rows.get(row.get('parentUuid')),
+                            earlier=rows.get(row.get('logicalParentUuid')))
     if at:node=rows.get(at)
     if not node:raise Blocked(_HISTORY_GONE)
     chain=[]
     while node:
         chain.append(node)
-        node=node['parent']
-    turns,before=[],None
+        node=node['parent'] or node['earlier']
+    turns,number,before=[],0,None
     for node in reversed(chain):
+        if node['earlier'] and not node['parent']:turns,before=[],None
         said=node['said']
-        name=said.split(' ',1)[0] if said else ''
+        name=_cli_head(said or '')
         if name in _CLI_RESETS:continue  # The first message comes after it.
         if said is not None and name!='/compact':
+            number+=1
             if not said:said='图片 · '+_hist_clock(node['when'])
-            turns.append(_HistTurn(len(turns)+1,node['uid'],before,_hist_short(said)))
+            turns.append(_HistTurn(number,node['uid'],before,_hist_short(said)))
         if node['point'] and (before or node['kind']!='system'):before=node['uid']
     return turns
 
@@ -161,18 +172,19 @@ def _hist_clock(when):
     except (TypeError,ValueError):return ''
 
 
-def _select_history(turn,session,pending):
+def _select_history(turn,session,pending,**changes):
     # A selection changes local routing only. It cannot send a prompt or
     # claim that Claude Code has already created the selected fork.
     s,b=turn.st,turn.bridge
     turn.check()
     _retire_session(b,s,preserve_cards=True)
-    old=s.session,s.pending_fork,s.inventory,s.receipt
+    changes.update(session=session,pending_fork=pending,inventory={},receipt=None)
+    old={name:getattr(s,name) for name in changes}
     try:
-        s.session,s.pending_fork,s.inventory,s.receipt=session,pending,{},None
+        vars(s).update(changes)
         if getattr(b,'store',None):b.store.save(s)
     except BaseException:
-        s.session,s.pending_fork,s.inventory,s.receipt=old
+        vars(s).update(old)
         raise
     s.done.clear()
 
@@ -223,9 +235,10 @@ def resume_action(turn,which=''):
     else:sid=_hist_pick(turn,rows)
     if not sid:return '已取消，保留当前会话。'
     if sid==s.session and not s.pending_fork:return '已经在这个会话中，可以直接继续对话。'
-    if any(other is not s and other.session==sid for other in list(getattr(b,'states',{}).values())):
-        return '另一个 WorkBuddy 任务正在使用这个会话，请在那个任务中继续。'
-    _select_history(turn,sid,None)
+    with b.guard:
+        if _session_taken(b,s,sid):return _SESSION_TAKEN
+    # The mode belongs to the session. Claude Code reports it at the start.
+    _select_history(turn,sid,None,cli_mode=None,next_mode=None,plan_from=None)
     return '已切换到会话 '+sid[:8]+'…，下一条消息从那里继续。'
 
 

@@ -54,7 +54,8 @@ def _cc_expanded(raw):
     name=m and (m[2] or m[4])
     if not name or not _S41_NAME.fullmatch(name) or _cc_slug(name)!=m[1]:
         raise _InvalidShortcut('没有识别这条菜单命令。请直接发送「/名称 参数」。')
-    return '/cc-'+name[1:]+(' '+m[3] if m[3] else '')
+    # The exact name. Only one that looks like a shortcut needs the prefix.
+    return ('/cc-' if name.startswith('/cc-') else '/')+name[1:]+(' '+m[3] if m[3] else '')
 
 _IMAGE_QUERY=re.compile(r'(?:<image_local_path>'+_IMAGE_QUERY_ROOT+r'[^<>\r\n]+</image_local_path>\s*){1,4}')
 

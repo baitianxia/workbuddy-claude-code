@@ -46,7 +46,9 @@ def rewind_action(turn,which=''):
     if which and not re.fullmatch('[1-9][0-9]{0,8}',which):
         return '请发送 /cc-rewind 选择轮次，或在命令后加轮次编号。'
     points=_hist_turns(turn)[::-1] if s.session else []
-    if which:points=[point for point in points if point.number==int(which)]
+    if which:
+        if points and int(which)<points[-1].number:return f'第 {which} 轮在上次压缩上下文之前，Claude Code 不能回到那里。'
+        points=[point for point in points if point.number==int(which)]
     if not points:return '当前会话没有'+('这一轮。' if which else '可以回退的轮次。')
     if _activity_pending(b,s):return '仍有待处理的后台卡片，请先发送「/wb 接回后台卡片」。'
     point=points[0] if which else _rw_pick(turn,points)
@@ -62,7 +64,7 @@ def rewind_action(turn,which=''):
         if not files:options=options[1:2]
         options.append(('取消','不作改动。'))
         if files:
-            turn.emit('**'+label+'及之后改动的文件** · +'+str(report.get('insertions',0))+' −'
+            turn.show_request('**'+label+'及之后改动的文件** · +'+str(report.get('insertions',0))+' −'
                       +str(report.get('deletions',0))+_literal('\n'.join(files)))
         choice=turn.request('回退','回到'+label+'之前？'+('只由命令改动的文件不会恢复。' if files else '没有可以恢复的文件修改。'+note),options)
         turn.check()
@@ -122,8 +124,12 @@ def _btw_beside(b,sid,rid,out,st,text,mid=''):
         key=(rid,'user',mid)
         if key in st.seen:return '该问题已处理，请重新发送。'
         _claim_input(st,key)
-        job=getattr(st.current,'job',None)
+        turn=st.current
+        job=getattr(turn,'job',None)
     if not text.strip():return _BTW_USAGE
     if not job or not job.session:return 'Claude Code 正在启动，请稍后再问。'
-    try:return _side_question(job,text,out.check if out else lambda:None,lambda:None)
+    def check():
+        if out:out.check()
+        if turn.cancel.is_set():raise Cancelled()
+    try:return _side_question(job,text,check,lambda:None)
     except Cancelled:raise Blocked('任务已停止，没有回答这个问题。') from None

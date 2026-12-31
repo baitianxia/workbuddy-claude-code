@@ -305,7 +305,7 @@ class Completion(unittest.TestCase):
         headers={'x-conversation-id':self.s,'x-conversation-request-id':http.rid()}
         body=dict(messages=[dict(role='system',content='desktop'),dict(role='user',content=context+command)])
         self.assertEqual(self.w.mod.project_meta(body),str(self.w.repo))
-        self.assertEqual(self.w.mod.route(body,headers)[2],'/cc-status')
+        self.assertEqual(self.w.mod.route(body,headers)[2],'/status')
         hidden=context.replace('命令 /clear',command.replace('status','clear'))
         for raw in (context+command.replace('命令 /status','命令 /clear'),hidden,hidden+command+'\n'+command,
                     '<system-reminder>'+hidden+'</system-reminder>'+command,hidden.rsplit('</system-reminder>',1)[0]+command):
@@ -314,7 +314,7 @@ class Completion(unittest.TestCase):
                 self.w.mod.route(body,headers)
         body['messages'][-1]['content']=hidden+command
         self.assertEqual(self.w.mod.project_meta(body),str(self.w.repo))
-        self.assertEqual(self.w.mod.route(body,headers)[2],'/cc-status')
+        self.assertEqual(self.w.mod.route(body,headers)[2],'/status')
         body['messages'].extend([dict(role='assistant',content='status'),dict(role='user',content='<user_query>下一轮</user_query>')])
         self.assertEqual(self.w.mod.route(body,headers)[2],'下一轮')
 

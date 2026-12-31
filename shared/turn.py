@@ -36,6 +36,7 @@ class Turn:
         self.background_prompt=None
         self.desktop_proof=False
         self.card_title=''
+        self.card_text=''  # What the card on display asks about.
         self.thread=threading.Thread(target=self.run,daemon=True)
 
     def check(self):
@@ -121,8 +122,15 @@ class Turn:
             pending=self.detached or self.front_card is not None or self.shown_tool is not None
             self.events.put(('buffer' if pending else 'text',text))
 
+    def show_request(self,text):
+        """Public text that belongs to the next card and returns with it."""
+        self.card_text+=text
+        self.emit(text)
+
     def request(self,title,summary,options,*,questions=None,details='',draft_labels=None):
         self.check()
+        # WorkBuddy returns each answer on a line that begins with its question.
+        summary=' '.join(summary.splitlines())
         job=self.job
         control=getattr(job,'waiting_on',None)
         if not self.can_ask:
@@ -191,6 +199,7 @@ class Turn:
                 return choice
         finally:
             self.answering,self.asked=self.waited(),None
+            self.card_text=''
             with self.st.io:
                 if self.wait is replies:
                     self.pending=None
@@ -202,8 +211,18 @@ class Turn:
         prior=self.pending
         if getattr(self,'draft',None):self.draft.confirm=None
         self.deferred_card=prior
-        preview=next((a[0] for _,a in self.st.done.values() if a[1] is prior),'')
-        _recover_stream(self,preview,prior)
+        # WorkBuddy has received the answer in front of it with the card.
+        _recover_stream(self,self.card_text,prior)
+
+    def reattach(self,rid,callid):
+        """Accept the answer to a card that arrived although its stream broke afterwards."""
+        # Called under st.io with a verified callback.
+        if (not self.recovering or self.rid!=rid or not self.waiting() or self.pending['id']!=callid
+                or getattr(self,'deferred_card',None) is self.pending):return False
+        self.events.skip_card(self.pending)
+        self.detached=False
+        if getattr(self.job,'waiting_on',None):self.shown_tool=self.pending
+        return True
 
     def stale_tool(self):
         return self.shown_tool is not None and (self.shown_tool is not self.pending or not self.waiting())
@@ -293,8 +312,6 @@ class Turn:
         if _cli_head(msg) in _CLI_RESETS and not self.desktop_proof:
             raise Blocked('无法核实本次 WorkBuddy 请求，原会话保留。')
         self.enter_folder()
-        # Whatever was to be continued, the user now wants an empty context.
-        if _cli_head(msg) in _CLI_RESETS:st.pending_fork=None
         if self.realtime:_rt_scope(st,b)
         self.front_enabled=bool((self.realtime or front or getattr(st,'front_auto',False))
             and self.can_ask and not self.detached and self.background_prompt is None

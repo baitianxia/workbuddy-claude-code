@@ -38,7 +38,7 @@ class SlashCommands(unittest.TestCase):
                                   receipt=None, cli_mode=None, next_mode=None, plan_from=None, inventory={})
         self.enterContext(patch.object(engine, '_real_root', return_value=self.root))
         self.turn = engine.Turn(SimpleNamespace(
-            model=engine.CLI, temp='.', store=None, cc_rows={}, cc_lock=threading.Lock(), closed=False), self.st, uuid4().hex, '同步斜杠命令', True)
+            model=engine.CLI, temp='.', store=None, cc_rows={}, cc_notice='', cc_lock=threading.Lock(), closed=False), self.st, uuid4().hex, '同步斜杠命令', True)
         self.turn.desktop_proof = True
         self.turn.approval = Mock(return_value=True)
         self.probe = self.enterContext(patch.object(engine, '_cc_probe', return_value=declared('model', brief='项目简报')))
@@ -76,11 +76,44 @@ class SlashCommands(unittest.TestCase):
         self.assertEqual(engine._cc_rows([]), {})
         self.assertEqual(engine._cc_rows(None), {})
 
+    def test_names_that_share_a_menu_file_reach_the_command_that_was_chosen(self):
+        names = ('Tools:Run', 'tools:run', 'tools--run', 'a--b', 'a:b')
+        for rows in (names, names[::-1]):
+            self.turn.bridge.cc_rows = listed = engine._cc_rows(declared(*rows))
+            engine._cc_write(self.root, engine._identity(self.root), listed, user=True)
+            files = {p.name[3:-3]: p.read_text(encoding='utf-8').rsplit('命令 ', 1)[1].strip() for p in (self.root/'commands').glob('cc-*')}
+            self.assertEqual({files['tools--run'], files['a--b']}, {'/'+rows[0], '/'+next(n for n in rows if n[0] == 'a')} if rows is names
+                             else {'/a:b', '/tools--run'})
+            for slug, name in files.items():
+                # As a file writes it, and as a shortcut that was typed.
+                raw = f'<command-message>cc-{slug}</command-message> <command-name>/cc-{slug}</command-name>\n命令 {name}'
+                text = engine.route(dict(messages=[dict(role='user',content=raw)]), self.headers)[2]
+                self.assertEqual(engine.slash41_route(self.turn, text), (name, None))
+            for name in rows:
+                self.assertEqual(engine.slash41_route(self.turn, '/cc-'+name), ('/'+name, None))
+        self.turn.bridge.cc_rows = engine._cc_rows(declared('a:b'))
+        self.assertEqual(engine.slash41_route(self.turn, '/cc-a--b x'), ('/a:b x', None))
+
+    def test_a_failed_menu_update_is_reported(self):
+        self.turn.bridge.store = object()
+        self.probe.return_value = declared('model')
+        with patch.object(engine, '_cc_profile', return_value=(self.root, 'pin')), patch.object(engine, '_cc_write') as write:
+            self.assertIn('已按 Claude Code', self.turn.execute())
+            write.side_effect = PermissionError
+            text = self.turn.execute()
+            self.assertNotIn('已按 Claude Code', text)
+            self.assertIn('无法写入用户命令目录', text)
+        self.probe.return_value = []
+        with self.assertRaisesRegex(engine.Blocked, '没有返回命令清单'):
+            self.turn.execute()
+
     def test_project_commands_need_a_project_and_an_approval(self):
-        for obj, field, value in [(self.st,'origin',None),(self.turn,'desktop_proof',False),(self.turn,'can_ask',False)]:
-            with self.subTest(field=field), patch.object(obj,field,value):
-                self.assertTrue(self.turn.execute())
+        for field in ('desktop_proof', 'can_ask'):
+            with self.subTest(field=field), patch.object(self.turn,field,False):
+                self.assertIn('已核验', self.turn.execute())
         self.probe.assert_not_called()
+        with patch.object(self.st, 'origin', None), patch.object(self.turn, 'enter_folder'):
+            self.assertIn('不更新', self.turn.execute())
         self.turn.approval.return_value = False
         self.assertEqual(self.turn.execute(), '')
         self.assertIsNone(self.probe.call_args.args[1].session)
@@ -158,7 +191,7 @@ class SlashCommands(unittest.TestCase):
         self.assertIsNone(engine.project_meta(body(command)))
         for text in [context+command, hidden+command, command, context+'<user_query>'+command+'</user_query>',
                      [dict(type='text',text=context),dict(type='input_text',text=command)]]:
-            self.assertEqual(engine.route(body(text),self.headers)[2], '/cc-status')
+            self.assertEqual(engine.route(body(text),self.headers)[2], '/status')
         for text in [context+command.replace('/cc-status','/cc-clear'), context+command+'\nother',
                      command+'\n'+command, context+command.replace('命令 /status','命令 /clear'),
                      context.replace('</system-reminder>', '')+command, hidden, hidden+command+'\n'+command,
@@ -189,9 +222,10 @@ class SlashCommands(unittest.TestCase):
                            ('plan','第一行\n  第二行\n\n<b>结尾</b>'), ('compact','ARGUMENTS: x\n命令 /clear'), ('mine','a</command-args>b'), ('model','$1 \\1')):
             for raw in (menu(name, args), context+menu(name, args), context+'\n'+menu(name, args)+'\n'):
                 with self.subTest(raw=raw):
-                    self.assertEqual(route(raw), '/cc-'+name+' '+args)
-        self.assertEqual(route(menu('tools--check', 'now', command='/tools:check')), '/cc-tools:check now')
-        self.assertEqual(route(menu('btw', '')), '/cc-btw')
+                    self.assertEqual(route(raw), '/'+name+' '+args)
+        self.assertEqual(route(menu('tools--check', 'now', command='/tools:check')), '/tools:check now')
+        self.assertEqual(route(menu('btw', '')), '/btw')
+        self.assertEqual(route(menu('cc-x', '1', command='/cc-x')), '/cc-cc-x 1')
         for raw in (menu('btw','甲','乙'), menu('btw','甲',command='/clear'), menu('btw','甲')+'\n多余',
                     menu('btw','甲').replace('\n\nARGUMENTS: 甲',''), menu('btw','甲')+menu('btw','甲')):
             with self.subTest(raw=raw), self.assertRaisesRegex(ValueError, '没有识别'):
@@ -209,7 +243,7 @@ class SlashCommands(unittest.TestCase):
             raw = context+indent+marker
             self.assertEqual(engine.route(dict(messages=[dict(role='user',content=raw)]), self.headers)[2], indent+marker)
         for raw in (marker, context+marker, context+'\n'+marker, context+'<user_query>'+marker+'</user_query>'):
-            self.assertEqual(engine.route(dict(messages=[dict(role='user',content=raw)]), self.headers)[2], '/cc-clear')
+            self.assertEqual(engine.route(dict(messages=[dict(role='user',content=raw)]), self.headers)[2], '/clear')
 
     def test_authorized_slash_commands_reach_cli_without_bridge_decisions(self):
         for raw in ('/cc-wb','/cc-status\n/clear','/cc-','/wb\n/login','/wb'):
@@ -306,8 +340,12 @@ class SlashCommands(unittest.TestCase):
         # The user approved the plan and the CLI left plan mode.
         self.st.cli_mode = 'default'
         self.assertEqual(send('/plan 改')[1:], (['改'], ['plan']))
-        self.st.cli_mode = self.st.plan_from = None
+        self.st.plan_from = None
         self.assertEqual(send('退出计划模式')[1:], ([], ['default']))
+        # What was asked for applies to the next message, also after a failure.
+        job.rpc.side_effect = engine.Blocked('未接受')
+        with self.assertRaises(engine.Blocked):send('/cc-plan')
+        self.assertEqual((self.st.cli_mode, self.st.next_mode), ('default', 'plan'))
 
     def test_reset_requires_desktop_proof_before_cli_launch(self):
         self.turn.prompt = '/cc-clear'

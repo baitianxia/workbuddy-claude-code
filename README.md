@@ -7,8 +7,8 @@
 
 | 系统 | 安装包 | 说明 |
 | --- | --- | --- |
-| Windows 10 / 11 x64 | [Windows 94 待实机验收包](packages/WorkBuddy-ClaudeCode-Windows-x64-94.zip) | [安装、诊断与卸载](windows/先读我.txt) |
-| macOS | [macOS 88 试用包](packages/WorkBuddy-18468-终端测试版.zip) | [使用说明](macos/使用说明.md) |
+| Windows 10 / 11 x64 | [Windows 95 待实机验收包](packages/WorkBuddy-ClaudeCode-Windows-x64-95.zip) | [安装、诊断与卸载](windows/先读我.txt) |
+| macOS | [macOS 89 试用包](packages/WorkBuddy-18468-终端测试版.zip) | [使用说明](macos/使用说明.md) |
 
 需要 Claude Code 2.1.278 或更高版本。Windows 版在安装和启动时核对，过旧时提示运行 `claude update`。安装包不含模型、登录凭据或会话记录，可用 [SHA256SUMS](packages/SHA256SUMS) 核对。
 
@@ -67,7 +67,7 @@ Windows 版的 Claude Code 使用你自己的设置，并继承桥接启动时�
    | 模型 ID | `claude-code` |
    | API Key | 面板上的「连接密钥」 |
 
-3. 新建任务，选中 `claude-code`，用「选择分组」→「选择本地文件夹」选好文件夹，直接开始对话。发送「/wb 桥接状态」可核对版本 `WB-LIVE-94-WIN` 和目录。
+3. 新建任务，选中 `claude-code`，用「选择分组」→「选择本地文件夹」选好文件夹，直接开始对话。发送「/wb 桥接状态」可核对版本 `WB-LIVE-95-WIN` 和目录。
 
 `claude-code` 只是 WorkBuddy 连接桥接的名称，实际模型由 Claude Code 决定。日常启动、诊断、升级、回退和卸载见[先读我](windows/先读我.txt)。
 

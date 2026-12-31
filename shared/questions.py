@@ -11,7 +11,7 @@ def _nq_questions(data):
         if type(options) is not list or not options or type(q.get('question')) is not str:return None
         if not all(type(o) is dict and type(o.get('label')) is str for o in options):return None
         text=lambda value:value if type(value) is str else ''
-        questions.append(dict(question=q['question'],header=text(q.get('header')),multiSelect=q.get('multiSelect') is True,
+        questions.append(dict(question=q['question'],header=' '.join(text(q.get('header')).split()),multiSelect=q.get('multiSelect') is True,
             options=[dict(label=o['label'],description=text(o.get('description')),preview=text(o.get('preview'))) for o in options]))
     return questions
 
@@ -136,7 +136,7 @@ def _nq_form(turn,questions):
         kind='多选' if multi else '单选'
         # The desktop uses the displayed question as a line key. Keep it
         # single-line, distinct and free of the result separator.
-        header=q['header'].strip()
+        header=q['header']
         text=(header+' · ' if header else '')+' '.join(q['question'].split())
         prefix=f'{i}. ' if len(questions)>1 else ''
         if not header or len(header.encode('utf-16-le'))>24:header=kind
@@ -197,7 +197,7 @@ def mcp_elicitation(turn,request):
     if not getattr(turn,'can_ask',True):return dict(action='cancel')
     name=_shapes(str(request.get('mcp_server_name') or 'MCP'))
     lines=[str(request[key]) for key in ('message','url') if request.get(key)]
-    turn.emit('**MCP '+name+' 请求填写信息**'+_literal('\n'.join(lines) or name))
+    turn.show_request('**MCP '+name+' 请求填写信息**'+_literal('\n'.join(lines) or name))
     schema=request.get('requested_schema')
     fields=schema.get('properties') if isinstance(schema,dict) else None
     if request.get('mode')=='url' or not isinstance(fields,dict) or not fields:

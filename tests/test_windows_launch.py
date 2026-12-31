@@ -20,7 +20,8 @@ class Launch(unittest.TestCase):
         turn = SimpleNamespace(st=state, rid='fixture', check=lambda: None, desktop_proof=desktop,
                                resume_thinking=lambda: None, end_thinking=lambda: None,
                                cancel=threading.Event(), refused=False,
-                               bridge=SimpleNamespace(claude='claude.exe', model=engine.CLI, port=None))
+                               bridge=SimpleNamespace(claude='claude.exe', model=engine.CLI, port=None, guard=threading.Lock()))
+        turn.show_request = lambda text: turn.emit(text)
         with patch.object(winproc, 'cli_version', return_value='2.1.278'), \
                 patch.object(engine, 'cli_env', return_value={}) as environment, \
                 patch.object(engine, '_scope', return_value=APP), \
@@ -140,7 +141,7 @@ class Launch(unittest.TestCase):
     def test_mcp_request_for_input_is_answered_in_the_types_of_its_schema(self):
         job = self.launch()
         job.initialize(self.event(job))
-        turn = job.turn = SimpleNamespace(can_ask=True, emit=Mock(), check=Mock(), waited=0)
+        turn = job.turn = SimpleNamespace(can_ask=True, show_request=Mock(), check=Mock(), waited=0)
         job.send = Mock()
         fields = dict(env=dict(type='string', enum=['dev', 'prod']), count=dict(type='integer'), ok=dict(type='boolean'), note=dict(type='string'))
         request = dict(subtype='elicitation', mcp_server_name='deploy', message='请填写', mode='form',

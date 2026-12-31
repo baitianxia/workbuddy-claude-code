@@ -418,5 +418,10 @@ class LiveSession(unittest.TestCase):
         with patch.object(engine, '_real_desktop', return_value=True):
             self.assertEqual(engine._btw_beside(self.bridge, 'a', 'r1', None, self.a, '进度？'), '旁答 进度？')
             self.assertIn('已处理', engine._btw_beside(self.bridge, 'a', 'r1', None, self.a, '进度？'))
+            # Stopping the task also ends the wait for an answer.
+            turn.job.send = lambda frame: turn.cancel.set()
+            with self.assertRaisesRegex(engine.Blocked, '任务已停止'):
+                engine._btw_beside(self.bridge, 'a', 'r3', None, self.a, '进度？')
+            self.assertFalse(turn.job.channel.asides)
         with patch.object(engine, '_real_desktop', return_value=False), self.assertRaises(engine.Blocked):
             engine._btw_beside(self.bridge, 'a', 'r2', None, self.a, '进度？')

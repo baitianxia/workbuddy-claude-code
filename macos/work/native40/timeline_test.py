@@ -1,6 +1,6 @@
 """Exercise real CLI message boundaries using memory-only desktop requests.
 
-Every native prompt is /context, a CLI-local query. There is no model server,
+Native prompts use only local CLI commands, including /context and /clear. There is no model server,
 no network listener and no user project, home, transcript or desktop involved.
 """
 from pathlib import Path
@@ -22,6 +22,11 @@ class Timeline(unittest.TestCase):
 
     def state(self):
         return self.f.m.one.states[self.s]
+
+    def turns(self):
+        """What /cc-rewind offers, read from Claude Code's transcript."""
+        view=type('View',(),dict(st=self.state(),bridge=self.f.m.one,check=lambda _:None))()
+        return self.f.m.current._hist_turns(view)
 
     def bridge(self,text,*,card=None,choice=None,replay=False,stream=True,**opts):
         # Preserve the complete WorkBuddy user query envelope, past assistant
@@ -66,104 +71,96 @@ class Timeline(unittest.TestCase):
             self.prompt(stream=i%2==0)
             if not original:original=self.state().session
             self.assertEqual(self.state().session,original)
-        entries=deepcopy(self.state().timeline)
-        self.assertEqual([e['n'] for e in entries],list(range(1,count+1)))
-        self.assertEqual([e['i'] for e in entries],list(range(1,count+1)))
-        self.assertEqual(len(set(e['after'][1] for e in entries)),count)
-        for i,e in enumerate(entries):
-            self.assertEqual(e['after'][0],original)
-            self.assertIn(e['after'][1],self.ids(original))
-            self.assertEqual(e['before'],entries[i-1]['after'] if i else [])
+        entries=self.turns()
+        self.assertEqual([(e.number,e.text) for e in entries],[(i,'/context') for i in range(1,count+1)])
+        self.assertIsNone(entries[0].before)
+        ids=self.ids(original)
+        for earlier,e in zip(entries,entries[1:]):
+            self.assertLess(ids.index(earlier.uid),ids.index(e.before))
+            self.assertLess(ids.index(e.before),ids.index(e.uid))
         return original,entries
 
-    def cut(self,mode=None,replacement='/context'):
+    def cut(self,mode=None,replacement='/context',keep=2):
         sid,entries=self.seed()
-        source=self.transcript(sid).read_bytes()
         history=self.ids(sid)
-        boundary=entries[1]['before'][1]
         if mode=='hot':
             self.f.stage(flow.ENGINE)
             self.f.reload()
-        elif mode=='cold':self.f.restart()
-        self.history=self.history[:2]
+        elif mode=='cold':
+            self.f.restart()
+        self.history=self.history[:keep]
         self.prompt(replacement)
-        current=self.state().session
-        self.assertNotEqual(sid,current)
+        self.assertEqual(self.state().session,sid)
         self.assertEqual(self.state().origin,self.f.repo)
-        self.assertEqual(self.state().mode,'跟随 Claude Code')
-        self.assertEqual(self.transcript(sid).read_bytes(),source)
-        fresh=self.ids(current)
-        kept=history[:history.index(boundary)+1]
-        self.assertEqual(fresh[:len(kept)],kept)
-        self.assertEqual([i for i in fresh if i in history],kept)
-        self.assertTrue(set(fresh)-set(history))
-        return current
+        self.assertEqual(self.turns()[:-1],entries)
+        self.assertEqual(self.ids(sid)[:len(history)],history)
+        self.assertEqual(list(self.transcript(sid).parent.glob('*.jsonl')),[self.transcript(sid)])
+        return sid
 
-    def test_repeated_prompts_create_distinct_boundaries(self):
-        self.seed()
+    def test_current_message_alone_keeps_native_session(self):
+        self.cut(keep=0,replacement='/context')
 
-    def test_shorter_identical_prompt_is_a_new_branch(self):
+    def test_native_clear_follows_cli_reset_and_stays_after_restart(self):
+        old,_=self.seed(1)
+        result,q,sent=self.bridge('/cc-clear')
+        self.assertIsNone(q,result)
+        self.assertIn('Claude Code 已清空上下文。',result)
+        new=self.state().session
+        self.assertTrue(new)
+        self.assertNotEqual(old,new)
+        self.assertTrue(self.transcript(old).exists())
+        self.history.extend([sent,dict(role='assistant',content=result)])
+        self.f.restart()
+        self.prompt()
+        self.assertEqual(self.state().session,new)
+        self.assertEqual([(e.number,e.before) for e in self.turns()],[(1,None)])
+
+    def test_native_named_resets(self):
+        for command in ('/cc-clear 旧名称','/cc-reset','/new 旧名称'):
+            with self.subTest(command=command):
+                self.prompt()
+                st=self.state()
+                old=st.session
+                text,q,_=self.bridge(command)
+                self.assertIsNone(q,text)
+                self.assertIn('Claude Code 已清空上下文。',text)
+                self.assertTrue(st.session and st.session!=old)
+                self.assertTrue(self.transcript(old).exists())
+                self.assertEqual(st.origin,self.f.repo)
+
+    def test_shorter_identical_prompt_keeps_session(self):
         self.cut()
 
-    def test_shorter_edited_prompt_is_a_new_branch(self):
-        self.cut(replacement='上下文')
-
-    def test_branch_survives_hot_swap(self):
+    def test_session_survives_hot_swap(self):
         self.cut('hot')
 
-    def test_branch_survives_cold_start(self):
+    def test_session_survives_cold_start(self):
         self.cut('cold')
 
-    def test_retry_cannot_fork_twice(self):
+    def test_retry_cannot_repeat_prompt(self):
         current=self.cut()
         old=self.transcript(current).read_bytes()
-        before=deepcopy(self.state().timeline)
+        before=self.turns()
         files=set(self.transcript(current).parent.glob('*.jsonl'))
         self.history=self.history[:-2]
         response,q,_=self.bridge('/context',replay=True)
         self.assertIsNone(q,response[:200])
         self.assertEqual(self.state().session,current)
-        self.assertEqual(self.state().timeline,before)
+        self.assertEqual(self.turns(),before)
         self.assertEqual(self.transcript(current).read_bytes(),old)
         self.assertEqual(set(self.transcript(current).parent.glob('*.jsonl')),files)
 
-    def test_denied_rewind_and_fork(self):
+    def test_denied_rewind(self):
         original,entries=self.seed(2)
         old=self.transcript(original).read_bytes()
-        for command in ('回退会话 1','分叉到 1'):
-            msg,q,_=self.bridge(command)
-            self.assertIsNotNone(q,msg[:250])
-            option=http.question(q)['options'][1]['label']
-            self.assertEqual(option,'仅允许本次')
-            _,next_q,_=self.bridge(command,card=q,choice='拒绝')
-            self.assertIsNone(next_q)
+        msg,q,_=self.bridge('/cc-rewind 1')
+        self.assertIsNotNone(q,msg[:250])
+        self.assertEqual({o['label'] for o in http.question(q)['options']},{'只恢复对话','取消'})
+        for choice in ('取消','只恢复对话'):  # A card is used once.
+            self.assertIsNone(self.bridge('/cc-rewind 1',card=q,choice=choice)[1])
             self.assertEqual(self.state().session,original)
-            self.assertEqual(self.state().timeline,entries)
+            self.assertEqual(self.turns(),entries)
             self.assertEqual(self.transcript(original).read_bytes(),old)
-            self.bridge(command,card=q,choice=option)
-            self.assertEqual(self.state().session,original)
-
-    def test_timeline_display_is_read_only(self):
-        original,entries=self.seed(2)
-        old=self.transcript(original).read_bytes()
-        msg,q,_=self.bridge('会话时间线')
-        self.assertIsNone(q,msg[:200])
-        self.assertIn('1',msg)
-        self.assertIn('2',msg)
-        self.assertEqual(self.state().session,original)
-        self.assertEqual(self.state().timeline,entries)
-        self.assertEqual(self.transcript(original).read_bytes(),old)
-
-    def test_slash_replay_blocked(self):
-        original,entries=self.seed(1)
-        old=self.transcript(original).read_bytes()
-        msg,q,_=self.bridge('重发消息 1')
-        self.assertIsNone(q,msg[:200])
-        self.assertTrue(msg)
-        self.assertNotIn('qwen2.5:14b',msg)
-        self.assertEqual(self.state().session,original)
-        self.assertEqual(self.state().timeline,entries)
-        self.assertEqual(self.transcript(original).read_bytes(),old)
 
     def test_untrusted_shorter_history_cannot_switch(self):
         original,entries=self.seed(2)
@@ -174,21 +171,62 @@ class Timeline(unittest.TestCase):
             self.assertIsNone(q,msg[:200])
             self.assertNotIn('qwen2.5:14b',msg)
             self.assertEqual(self.state().session,original)
-            self.assertEqual(self.state().timeline,entries)
+            self.assertEqual(self.turns(),entries)
             self.assertEqual(self.transcript(original).read_bytes(),old)
 
-    def test_approved_fork_keeps_only_selected_prefix(self):
+    def select(self,cmd,choice='仅允许本次'):
+        # Asking for changed files is no message to the model.
+        send=self.f.mod.Native.send
+        def observe(job,frame,*args,**kwargs):
+            self.assertNotEqual(frame['type'],'user')
+            return send(job,frame,*args,**kwargs)
+        with patch.object(self.f.mod.Native,'send',observe):
+            msg,q,_=self.bridge(cmd)
+            self.assertIsNotNone(q,msg[:200])
+            result,q,_=self.bridge(cmd,card=q,choice=choice)
+            self.assertIsNone(q,result[:200])
+        return result
+
+    def test_pending_and_empty_rewind_are_local(self):
+        original,entries=self.seed(2)
+        self.select('/cc-rewind 2','只恢复对话')
+        self.assertEqual(self.state().pending_fork,[original,entries[1].before,''])
+        self.assertEqual(self.state().session,original)
+        self.assertIn('已切换到会话',self.bridge('/resume '+original)[0])
+        self.assertEqual((self.state().session,self.state().pending_fork),(original,None))
+        self.select('/cc-rewind 1','只恢复对话')
+        self.assertEqual((self.state().session,self.state().pending_fork),(None,None))
+        self.assertIn('已切换到会话',self.bridge('/resume '+original)[0])
+        self.assertEqual(self.state().session,original)
+
+    def test_rewind_keeps_only_the_selected_prefix(self):
         original,entries=self.seed(2)
         old=self.transcript(original).read_bytes()
-        cmd='分叉到 1'
-        msg,q,_=self.bridge(cmd)
-        self.assertIsNotNone(q,msg[:200])
-        result,q,_=self.bridge(cmd,card=q,choice='仅允许本次')
-        self.assertIsNone(q,result[:200])
+        self.select('/cc-rewind 2','只恢复对话')
+        self.assertIn('已从当前位置分支',self.bridge('/cc-branch 试验')[0])
+        point=[original,entries[1].before,'试验']
+        self.assertEqual((self.state().session,self.state().pending_fork),(original,point))
+        self.assertEqual(list(self.transcript(original).parent.glob('*.jsonl')),[self.transcript(original)])
+        self.f.restart()
+        with patch.object(self.f.mod.Native,'send',side_effect=AssertionError('no message yet')):
+            self.assertIn('所选位置分支',self.bridge('/wb 桥接状态')[0])
+        self.assertEqual((self.state().session,self.state().pending_fork),(original,point))
+        sent=[]
+        send=self.f.mod.Native.send
+        def observe(job,frame,*args,**kwargs):
+            if frame.get('type')=='user':sent.append(frame['message']['content'])
+            return send(job,frame,*args,**kwargs)
+        with patch.object(self.f.mod.Native,'send',observe):
+            self.prompt()
+        self.assertEqual(sent,['/context'])
+        self.assertIsNone(self.state().pending_fork)
         current=self.state().session
-        self.assertNotEqual(current,original,result[:200])
-        self.assertIn(entries[0]['after'][1],self.ids(current))
-        self.assertNotIn(entries[1]['after'][1],self.ids(current))
-        self.assertEqual(self.transcript(original).read_bytes(),old)
+        self.assertNotEqual(current,original)
+        self.assertIn(entries[1].before,self.ids(current))
+        self.assertNotIn(entries[1].uid,self.ids(current))
+        saved=self.transcript(original).read_bytes()
+        self.assertTrue(saved.startswith(old))
+        for row in saved[len(old):].splitlines():
+            self.assertIn(json.loads(row)['type'],('last-prompt','cost-state'))
 
 if __name__=='__main__':unittest.main(verbosity=2)

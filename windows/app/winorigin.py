@@ -10,7 +10,6 @@ import re
 import socket
 import struct
 import subprocess
-import time
 
 _LOOPBACK = '127.0.0.1'
 _IP = socket.inet_aton(_LOOPBACK)
@@ -18,32 +17,27 @@ _V6 = b'\0' * 10 + b'\xff\xff' + _IP
 _UID = re.compile(r'[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}')
 _RID = re.compile(r'[0-9a-fA-F]{32}|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}')
 _DIR_ERROR = (OSError, ValueError, TypeError, RuntimeError, AttributeError, KeyError)
-_DENY_DIRS = frozenset(('appdata', 'local settings', 'application data', 'public',
-    'windows', 'program files', 'program files (x86)', 'programdata', 'microsoft',
-    'pictures', 'music', 'videos', 'contacts', 'favorites', 'secrets', 'ntuser.dat'))
-_BROAD = frozenset(('projects', 'project', 'documents', 'desktop', 'downloads',
-    'workbuddy', 'code', 'developer', 'repos', 'source', 'src', 'onedrive'))
 _INVALID = re.compile(r'[:<>|"?*' + chr(96) + r'\x00-\x1f]|[. ]$')
 _RESERVED = re.compile(r'(?i)(?:con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³]|conin\$|conout\$)(?:\.|$)')
 
 
 def windows_path(value):
-    """Lexical normalization only. Never trust UNC, device/ADS, or drive-relative names."""
-    if not isinstance(value, str) or not value.isprintable() or len(value) > 1024:
+    """Lexical normalization only: a drive or share path without DOS aliases."""
+    if not isinstance(value, str) or not value.isprintable() or len(value) > 32000:
         return None
     name = value.replace('/', '\\')
-    if name.endswith('\\'):
-        name = name[:-1]
-    if not re.match(r'^[a-zA-Z]:\\', name):
+    share = re.match(r'^\\\\[^\\?.][^\\]*\\[^\\]+', name)
+    head = share[0] if share else name[:2]
+    if not share and not re.match(r'^[a-zA-Z]:\\', name):
         return None
-    for part in name[3:].split('\\'):
-        if (not part or part in ('.', '..') or _INVALID.search(part)
-                or _RESERVED.match(part) or len(part) > 255):
+    parts = name[len(head):].strip('\\')
+    for part in parts.split('\\') if parts else ():
+        if not part or part in ('.', '..') or _INVALID.search(part) or _RESERVED.match(part) or len(part) > 255:
             return None
-    return name[0].upper() + name[1:]
+    return (head if share else head.upper()) + '\\' + parts
 
 
-def project_meta(body):
+def project_meta(body, *, query_prefix=None):
     """Only inspect the system envelope and the first pre-query user_info header."""
     messages = body['messages']
     first = messages[0]
@@ -55,8 +49,8 @@ def project_meta(body):
         user = ''.join(t['text'] for t in user if isinstance(t, dict)
                        and t.get('type') in ('text','input_text') and isinstance(t.get('text'), str))
     folders = []
-    if isinstance(user, str) and '<user_query>' in user:
-        pre = user.partition('<user_query>')[0]
+    if isinstance(user, str) and (query_prefix or '<user_query>' in user):
+        pre = query_prefix(user) if query_prefix else user.partition('<user_query>')[0]
         if '<user_info>' in pre:
             if pre.count('<user_info>') != 1 or pre.count('</user_info>') != 1 or pre.find('<user_info>') >= 256:
                 return None
@@ -230,8 +224,7 @@ def _signature_status(path):
         before = stamp()
     except _DIR_ERROR:
         return 'path'
-    last = _last_signed
-    if last and last[0] == before and time.monotonic() < last[1]:
+    if _last_signed == before:
         return 'workbuddy'
     try:
         code = _authenticode(path)
@@ -244,12 +237,10 @@ def _signature_status(path):
             return 'path'
     except _DIR_ERROR:
         return 'path'
-    _last_signed = (before, time.monotonic() + 45)
+    # Valid for as long as the file is the same. The check starts PowerShell
+    # and reads the whole program, too slow to repeat in front of a message.
+    _last_signed = before
     return 'workbuddy'
-
-
-def _signed(path):
-    return _signature_status(path) == 'workbuddy'
 
 
 def peer_install(h, target):
@@ -301,6 +292,42 @@ def _has_task(root, sid, secure):
     return False
 
 
+def task_record(root, sid, secure):
+    """Find the one WorkBuddy history file of a task. Never follow a link."""
+    projects = root.parent / 'projects'
+    secure(projects, directory=True)
+    record = None
+    with os.scandir(projects) as entries:
+        for index, entry in enumerate(entries):
+            if index >= 8192:
+                return None
+            if not entry.is_dir(follow_symlinks=False):
+                continue
+            candidate = projects / entry.name / (sid + '.jsonl')
+            if not os.path.lexists(candidate):
+                continue
+            try:
+                secure(candidate.parent, directory=True)
+            except _DIR_ERROR:
+                continue
+            if record is not None:
+                return None
+            record = candidate
+    return record
+
+
+def record_tail(path, limit):
+    """Read complete lines from the end of a growing record."""
+    import winfs
+    # WorkBuddy owns this file and must be able to replace it while it is read.
+    with winfs.reading(path, shared=True) as (stream, info):
+        start = max(0, info.st_size - limit)
+        if start:
+            stream.seek(start-1)
+            stream.readline(limit+1)
+        return stream.read(info.st_size - stream.tell())
+
+
 def _task_request(root, sid, rid, meta, secure):
     """Check an exact local request when its file tree is not yet available.
 
@@ -308,58 +335,29 @@ def _task_request(root, sid, rid, meta, secure):
     project history already has the user request with a server-supplied cwd.
     Never infer a path from a group name, chat text or a previous request.
     """
-    import winfs
-    projects = root.parent / 'projects'
-    secure(projects, directory=True)
-    record = None
-    with os.scandir(projects) as entries:
-        for index, entry in enumerate(entries):
-            if index >= 8192:
-                return False
-            if not entry.is_dir(follow_symlinks=False):
-                continue
-            group = projects / entry.name
-            try:
-                secure(group, directory=True)
-            except _DIR_ERROR:
-                continue
-            candidate = group / (sid + '.jsonl')
-            if not os.path.lexists(candidate):
-                continue
-            if record is not None:
-                return False
-            record = candidate
+    record = task_record(root, sid, secure)
     if record is None:
         return False
 
     # Bound local I/O even on an old project. Only parse complete user records
     # containing this request ID. No content field is used, copied or logged.
     found = False
-    with winfs.reading(record) as (stream, info):
-        limit = 4 * 1024 * 1024
-        start = max(0, info.st_size - limit)
-        if start:
-            stream.seek(start-1)
-            stream.readline(limit+1)
-        needle = rid.encode('ascii')
-        while stream.tell() < info.st_size:
-            line = stream.readline(info.st_size-stream.tell())
-            if not line:
-                return False
-            if needle not in line or not line.endswith(b'\n'):
-                continue
-            row = json.loads(line, object_pairs_hook=_strict_pairs)
-            if row.get('type') != 'message' or row.get('role') != 'user':
-                continue
-            provider = row.get('providerData')
-            if (not isinstance(provider, dict) or provider.get('startsNewUserRequest') is not True
-                    or provider.get('conversationRequestId') != rid):
-                continue
-            cwd = windows_path(row.get('cwd'))
-            if (row.get('sessionId') != sid or not cwd or
-                    PureWindowsPath(cwd) != PureWindowsPath(meta)):
-                return False
-            found = True
+    needle = rid.encode('ascii')
+    for line in record_tail(record, 4 * 1024 * 1024).splitlines(keepends=True):
+        if needle not in line or not line.endswith(b'\n'):
+            continue
+        row = json.loads(line, object_pairs_hook=_strict_pairs)
+        if row.get('type') != 'message' or row.get('role') != 'user':
+            continue
+        provider = row.get('providerData')
+        if (not isinstance(provider, dict) or provider.get('startsNewUserRequest') is not True
+                or provider.get('conversationRequestId') != rid):
+            continue
+        cwd = windows_path(row.get('cwd'))
+        if (row.get('sessionId') != sid or not cwd or
+                PureWindowsPath(cwd) != PureWindowsPath(meta)):
+            return False
+        found = True
     return found
 
 
@@ -402,29 +400,13 @@ def _manifest(root, sid, rid, meta, secure, read):
     return True
 
 
-def project_root(meta, bridge, home, skip, markers, engine, secure):
-    """Validate the same directory on initial grant, every tool and session restore."""
+def project_root(meta):
+    """The folder WorkBuddy selected. What happens in it is up to Claude Code."""
     if not windows_path(meta):
         return None
     try:
         path = Path(meta)
-        if not path.is_absolute() or home not in path.parents:
-            return None
-        parts = path.relative_to(home).parts
-        if not parts or (len(parts) == 1 and parts[0].casefold() in _BROAD):
-            return None
-        if any(x.startswith('.') or x.casefold() in _DENY_DIRS or x.casefold() in skip for x in parts):
-            return None
-        for protected in (Path(bridge.temp).parent, Path(engine).resolve().parent):
-            if path == protected or protected in path.parents or path in protected.parents:
-                return None
-        secure(path, directory=True)
-        resolved = path.resolve(strict=True)
-        if resolved != path:
-            return None
-        # The WorkBuddy task determines the folder. Empty folders and ordinary
-        # documents are valid too. Never enumerate user files to infer intent.
-        return resolved
+        return path if path.is_absolute() and path.is_dir() else None
     except _DIR_ERROR:
         return None
 
@@ -452,7 +434,7 @@ def identity_hint(reason):
 
 
 def desktop_request(sid, rid, requested, out, bridge, *, peer, root, manifests, secure, read):
-    """Only a signed WorkBuddy request may receive controls. A project needs a separate proof."""
+    """Only a signed WorkBuddy request may receive controls. A folder needs a separate proof."""
     if not isinstance(sid, str) or not _UID.fullmatch(sid):
         return False, None, identity_hint('session')
     if not isinstance(rid, str) or not _RID.fullmatch(rid):
@@ -474,7 +456,7 @@ def desktop_request(sid, rid, requested, out, bridge, *, peer, root, manifests, 
             return True, None, '无法确认本次请求的工作目录。请在 WorkBuddy 新建任务，通过「选择分组」选择本地文件夹。'
         folder = root(requested, bridge)
         if not folder:
-            return True, None, '项目目录未通过检查。请选择用户目录下独立、无链接的项目文件夹。'
+            return True, None, '这个文件夹打不开。请确认文件夹还在，或在 WorkBuddy 新建任务重新选择。'
         return True, str(folder), ''
     except _DIR_ERROR:
         return True, None, '任务记录无法核对。请在 WorkBuddy 新建任务，通过「选择分组」选择本地文件夹。'

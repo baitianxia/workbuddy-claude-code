@@ -14,7 +14,7 @@ from zipfile import ZipFile
 
 WINDOWS = Path(__file__).resolve().parents[1] / 'windows'
 sys.path.insert(0, str(WINDOWS / 'app'))
-import install, instance, media, uninstall, winfs
+import install, instance, uninstall, winfs
 sys.path.pop(0)
 
 
@@ -42,7 +42,8 @@ class Uninstall(TestCase):
             state = install.mkdir(folder/'state')
             ledger = install.mkdir(state/('s-'+'1'*32))
             install.write(ledger/'ledger.json', b'{"v":2}')
-        current = media.lib(self.home).name
+        # Unpacked by releases before 93.
+        current = 'media-cpython-313-0123456789ab'
         for name in ('media-cpython-313', current, current+'.old-01234abc'):
             lib = install.mkdir(self.home/name)
             for package in ('PIL', 'pypdf'):
@@ -104,7 +105,7 @@ class Uninstall(TestCase):
         self.assertIs(self.request('2','Y'), True)
         self.assertEqual(self.files(self.root), {p.relative_to(self.root):b'preserve' for p in extras})
 
-    def test_offline_payload_and_standalone_uninstaller(self):
+    def test_shipped_package_has_a_standalone_uninstaller(self):
         packages = WINDOWS.parent/'packages'
         (name,) = [s.split('  ')[1] for s in (packages/'SHA256SUMS').read_text(encoding='utf-8').splitlines()
                    if '  WorkBuddy-ClaudeCode-Windows-x64-' in s]
@@ -114,20 +115,15 @@ class Uninstall(TestCase):
         install.activate(self.home, install.stage(bundle, self.home))
         self.assertEqual((self.home/'06-Uninstall.cmd').read_bytes(), (bundle/'06-Uninstall.cmd').read_bytes())
         fs, _ = uninstall._helpers(self.home)
-        target = install.mkdir(media.lib(self.home))
-        wheels = [n for n in media.WHEELS if 'cp313-' in n or n.startswith('pypdf-')]
-        # Unpack the actual wheels on every host, without loading Windows binaries.
-        with patch.object(media, 'compatible', return_value=wheels):
-            media.unpack(bundle/'offline', target)
-        self.assertTrue(media.available(self.home))
         with patch('builtins.input', side_effect=['1','Y']):
             self.assertTrue(uninstall.run(self.home, fs, self.ipc, self.port_free))
         self.assertFalse(self.home.exists())
         self.assertEqual(install.review(bundle), install.review(WINDOWS))
 
-    def test_rollback_keeps_uninstaller_and_removes_all_three_release_layouts(self):
+    def test_uninstall_can_remove_inactive_releases_without_loading_old_code(self):
         current = self.populate()
-        for files in (install.V45_FILES, install.OLD_FILES):
+        trimmed = install.FILES - {'app/uninstall.py','06-Uninstall.cmd'}
+        for files in (trimmed, trimmed - {'app/instance.py','app/tray.py','05-Background.cmd'}):
             manifest = {name:install.digest((current/name).read_bytes()) for name in sorted(files)}
             payload = json.dumps(manifest).encode()
             older = install.mkdir(current.parent/install.digest(payload)[:16])
@@ -135,7 +131,8 @@ class Uninstall(TestCase):
             for name in manifest:
                 install.write(older/name, (current/name).read_bytes())
             install.write(older/'manifest.json', payload)
-            install.activate(self.home, older)
+            with self.assertRaises(ValueError):
+                install.activate(self.home, older)
             for name in ('06-Uninstall.cmd','app/uninstall.py','app/instance.py','app/winfs.py'):
                 self.assertEqual((self.home/name).read_bytes(), (current/name).read_bytes())
         self.assertIs(self.request('2','Y'), True)

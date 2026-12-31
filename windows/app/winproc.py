@@ -1,25 +1,35 @@
-"""Native subprocess and model runtime for the Windows bridge (standard library)."""
+"""Claude Code subprocess management for the Windows bridge (standard library)."""
 import contextlib
 from functools import lru_cache
+from itertools import chain
 import re
 from collections import ChainMap
 import ctypes
-import http.client
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import shutil
-import socket
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 
 WINDOWS = os.name == "nt"
-LOCAL = "127.0.0.1"
-SUPPORTED = ("qwen2.5:7b", "qwen2.5:14b")
 CLI = "Claude Code"
+# The oldest release whose event identifiers, permission handshake and launch
+# options have been verified against the real program.
+MIN_CLI = (2, 1, 278)
+JS_ENTRIES = ('.js', '.cjs', '.mjs')
+
+
+class _NodeScript(str):
+    """Keep the verified Node binding with the script for probing and launch."""
+    def __new__(cls, path, node):
+        script = super().__new__(cls, path)
+        script.node = node
+        return script
 
 
 def _installed_path():
@@ -61,7 +71,9 @@ def _pe(path):
         if len(header) != 64 or not header.startswith(b'MZ'):
             return False
         f.seek(int.from_bytes(header[60:64], 'little'))
-        return f.read(4) == b'PE\0\0'
+        # The Windows bundle supports AMD64. Check the COFF Machine field as
+        # well as the signature, before attempting to launch any candidate.
+        return f.read(6) == b'PE\0\0\x64\x86'
 
 
 def _package(folder, name):
@@ -72,8 +84,30 @@ def _package(folder, name):
         data = source.read(131073)
     if len(data) > 131072:
         return {}
-    obj = json.loads(data)
+    obj = json.loads(data.decode('utf-8-sig'))
     return obj if isinstance(obj, dict) and obj.get("name") == name else {}
+
+
+def _external(path):
+    return _local(path) and not any(part.lower() in ("anthropicclaude", "windowsapps")
+                                    for part in path.parts)
+
+
+def _npm_entry(package, bins, cwd):
+    entry = bins.get("claude") if isinstance(bins, dict) else bins
+    if not isinstance(entry, str) or not entry:
+        return None
+    relative = PureWindowsPath(entry)
+    if (relative.anchor or '..' in relative.parts or ':' in entry
+            or relative.suffix.lower() not in (*JS_ENTRIES, '.exe')):
+        return None
+    candidate = package.joinpath(*relative.parts)
+    if not _external(candidate):
+        return None
+    real = candidate.resolve(strict=True)
+    if (real.is_relative_to(package) and real.parent != cwd and _external(real)
+            and real.suffix.lower() == relative.suffix.lower() and real.is_file()):
+        return real
 
 
 def _npm_claude(env, home, cwd):
@@ -82,32 +116,35 @@ def _npm_claude(env, home, cwd):
     roots = [Path(env.get("NPM_CONFIG_PREFIX", "").strip('"')), roaming / "npm"]
     roots.extend(_path_dirs(env))
     for prefix in dict.fromkeys(roots):
-        if not _local(prefix) or "node_modules" in (x.lower() for x in prefix.parts):
+        if not _external(prefix) or "node_modules" in (x.lower() for x in prefix.parts):
             continue
         try:
             if prefix == cwd or prefix.resolve() == cwd:
                 continue
             if prefix not in roots[:2] and not (prefix / "claude.cmd").is_file():
                 continue
-            scope = prefix.resolve(strict=True) / "node_modules/@anthropic-ai"
-            if not _local(scope) or scope == cwd:
+            scope = (prefix / "node_modules/@anthropic-ai").resolve(strict=True)
+            package = (scope / "claude-code").resolve(strict=True)
+            if not _external(scope) or not _external(package) or cwd in (scope, package):
                 continue
-            package = scope / "claude-code"
             info = _package(package, "@anthropic-ai/claude-code")
-            bins = info.get("bin")
-            if not isinstance(bins, dict):
+            entry = _npm_entry(package, info.get("bin"), cwd)
+            if entry is None:
                 continue
-            entry = bins.get("claude")
-            if entry in ("cli.js", "./cli.js"):
-                script = package / "cli.js"
-                if script.is_file() and script.resolve(strict=True) == script and script.parent != cwd:
-                    _find("node", env, home, cwd)
-                    return str(script)
-            if entry not in ("bin/claude.exe", "./bin/claude.exe"):
+            if entry.suffix.lower() in JS_ENTRIES:
+                sibling = prefix / 'node.exe'
+                if os.path.lexists(sibling):
+                    node = next(_native_paths('node', [sibling], cwd), None)
+                    if node is None:
+                        continue
+                else:
+                    node = _find("node", env, home, cwd)
+                yield _NodeScript(entry, node)
                 continue
-            exe = package / "bin/claude.exe"
-            if exe.is_file() and exe.resolve(strict=True) == exe and exe.parent != cwd and _pe(exe):
-                return str(exe)
+            if _pe(entry):
+                yield str(entry)
+            if entry != package / 'bin/claude.exe':
+                continue
             # The x64 binary can be nested or hoisted. Only use a matching
             # platform dependency of this exact package, never a staging copy.
             deps = info.get("optionalDependencies")
@@ -119,7 +156,7 @@ def _npm_claude(env, home, cwd):
                 if not exe.is_file() or exe.resolve(strict=True) != exe or exe.parent == cwd:
                     continue
                 if _package(exe.parent, platform).get("version") == deps[platform] and _pe(exe):
-                    return str(exe)
+                    yield str(exe)
         except (OSError, ValueError, RuntimeError, OverflowError):
             continue
 
@@ -140,13 +177,9 @@ def _candidates(name, env, home):
                 yield p
         for p in installed:
             yield p / "Git" / ("bin/bash.exe" if name == "bash" else "cmd/git.exe")
-    if name == "ollama":
-        for p in reversed(installed):
-            yield p / "Ollama/ollama.exe"
     if name == "claude":
         yield home / ".local/bin/claude.exe"
-    if name in ("claude", "ollama"):
-        package = {"claude": "Anthropic.ClaudeCode", "ollama": "Ollama.Ollama"}[name]
+        package = "Anthropic.ClaudeCode"
         for root in [p / "Microsoft/WinGet" for p in local] + [p / "WinGet" for p in programs]:
             yield root / "Links" / (name + ".exe")
             for d in sorted((root / "Packages").glob(package + "_*")):
@@ -164,9 +197,7 @@ def _candidates(name, env, home):
             yield p / "node.exe"
 
 
-def _find(name, env, home, cwd):
-    override = env.get("WB_CLAUDE_EXE", "").strip() if name == "claude" else ""
-    candidates = [Path(override.strip('"'))] if override else _candidates(name, env, home)
+def _native_paths(name, candidates, cwd):
     for p in candidates:
         if not _local(p) or p.name.lower() != name + ".exe":
             continue
@@ -176,37 +207,60 @@ def _find(name, env, home, cwd):
             real = p.resolve(strict=True)
             if real.parent == cwd or not _local(real) or real.suffix.lower() != ".exe":
                 continue
-            if name == "claude" and any(part.lower() in ("anthropicclaude", "windowsapps") for part in real.parts):
+            if name in ("claude", "node") and not (_external(p) and _external(real)):
                 continue  # Claude Desktop and its Microsoft Store execution aliases
-            if (override or name == "node") and not _pe(real):
+            if name in ("claude", "node") and not _pe(real):
                 continue
             if name == "bash" and not (real.parent.parent / "cmd/git.exe").is_file():
                 continue
-            return str(real)
+            yield str(real)
         except (OSError, ValueError, RuntimeError):
             continue
+
+
+def _find(name, env, home, cwd):
+    override = env.get("WB_CLAUDE_EXE", "").strip() if name == "claude" else ""
+    candidates = [Path(override.strip('"'))] if override else _candidates(name, env, home)
+    paths = _native_paths(name, candidates, cwd)
+    if name == "claude" and not override:
+        paths = chain(paths, _npm_claude(env, home, cwd))
+    seen = set()
+    failure = None
+    for path in paths:
+        if name != "claude":
+            return path
+        key = (path, getattr(path, 'node', None))
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            cli_version(path)
+        except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+            failure = exc
+            continue
+        return path
+    if failure:
+        reason = (str(failure) if isinstance(failure, RuntimeError) else
+                  "Claude Code 探测超时。" if isinstance(failure, subprocess.TimeoutExpired)
+                  else "无法启动 Claude Code。")
+        raise RuntimeError(("WB_CLAUDE_EXE 无效。" if override else "") + reason) from failure
     if override:
         raise RuntimeError("WB_CLAUDE_EXE 无效。请选择本机 Claude Code 的 claude.exe。")
-    if name == "claude":
-        path = _npm_claude(env, home, cwd)
-        if path:
-            return path
-    label = {"claude": "Claude Code", "ollama": "Ollama", "bash": "Git Bash", "git": "Git", "node": "Node.js"}[name]
+    label = {"claude": "Claude Code", "bash": "Git Bash", "git": "Git", "node": "Node.js"}[name]
     raise RuntimeError("未找到 " + label + "。请安装后重新打开启动器。")
 
 
-def binary(name, installed=None):
-    """Find a native executable or the official legacy npm cli.js for Node."""
-    if name not in ("claude", "ollama", "git", "bash", "node"):
+def binary(name):
+    """Find a native executable or the declared npm script with its Node runtime."""
+    if name not in ("claude", "git", "bash", "node"):
         raise ValueError("未知依赖")
     if WINDOWS:
         # Preserve case-insensitive lookups (ProgramFiles etc.) on Windows.
         path = os.environ.get("PATH", "") + ";" + _installed_path()
         env = ChainMap({"PATH": path}, os.environ)
         return _find(name, env, Path.home(), Path.cwd().resolve())
-    default = {"claude": Path.home() / ".local/bin/claude", "ollama": Path("/usr/local/bin/ollama")}
-    hint = installed or default.get(name)
-    path = str(hint) if hint and Path(hint).is_file() else shutil.which(name)
+    hint = Path.home() / ".local/bin/claude" if name == "claude" else None
+    path = str(hint) if hint and hint.is_file() else shutil.which(name)
     if not path or not os.access(path, os.X_OK):
         raise RuntimeError("未找到可执行文件 " + name + "。")
     return path
@@ -215,39 +269,106 @@ def binary(name, installed=None):
 def claude_command(path):
     """Build argv for the entry point already resolved by binary('claude')."""
     entry = Path(path)
-    if entry.name.lower() == 'cli.js' and entry.is_absolute():
-        return [binary('node'), str(path)]
+    if entry.suffix.lower() in JS_ENTRIES and entry.is_absolute():
+        return [path.node if isinstance(path, _NodeScript) else binary('node'), str(path)]
     return [str(path)]
 
 
-def cli_version(path):
-    entry=Path(path)
-    stat=entry.stat()
-    return _cli_version(tuple(claude_command(path)),stat.st_size,stat.st_mtime_ns)
-
-
 @lru_cache(maxsize=8)
-def _cli_version(command,size,mtime):
-    result=subprocess.run([*command,'--version'],stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,
-                   stderr=subprocess.DEVNULL,cwd=Path(os.environ['SystemRoot'])/'System32' if WINDOWS else '/',
-                   timeout=18,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
-    match=re.search(rb'(?im)^\s*(?:Claude Code\s+)?v?(\d+\.\d+(?:\.\d+){0,3})\b',result.stdout)
-    if result.returncode or not match:
-        raise RuntimeError('无法核实 Claude Code 版本。请在终端检查 claude --version。')
-    return match[1].decode('ascii')
+def _version_slot(command, stamps, profile):
+    # Background discovery and chat share a successful probe, never the caller's
+    # timeout, cancellation callback, or a failed invocation.
+    return SimpleNamespace(lock=threading.Lock(), value=None)
 
 
-def models():
-    location = os.environ.get("OLLAMA_MODELS", "").strip().strip('"') if WINDOWS else ""
-    p = Path(location) if location else Path.home() / ".ollama/models"
-    if not p.is_absolute() or ".." in p.parts or p.drive.startswith("\\\\"):
-        raise RuntimeError("OLLAMA_MODELS 应指向本机绝对路径。")
+def _probe(args, tmp, env, interval):
+    """Bound the whole probe process tree, including an npm launcher."""
+    interval()
+    opts = dict(cwd=tmp, env=env, stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     if WINDOWS:
-        drive_type = ctypes.WinDLL("kernel32").GetDriveTypeW
-        drive_type.argtypes, drive_type.restype = [ctypes.c_wchar_p], ctypes.c_uint
-        if drive_type(p.anchor) not in (2, 3, 6) or drive_type(p.resolve().anchor) not in (2, 3, 6):
-            raise RuntimeError("模型目录须在本机磁盘上。")
-    return p
+        proc = _gated(args, _Job, creationflags=subprocess.CREATE_NO_WINDOW, **opts)
+    else:
+        proc = subprocess.Popen(args, start_new_session=True, **opts)
+    with proc:
+        try:
+            while True:
+                wait = interval()
+                try:
+                    out, err = proc.communicate(timeout=wait)
+                    return proc.returncode, out, err
+                except subprocess.TimeoutExpired:
+                    continue
+        except BaseException:
+            if WINDOWS:
+                proc._wb_job.close()
+            else:
+                import signal
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+            proc.communicate()
+            raise
+        finally:
+            if WINDOWS:
+                proc._wb_job.close()
+
+
+def _stream_options(help_text):
+    # Each format option must advertise stream-json. Its choices may wrap
+    # across lines. Mentions in the description of another option do not count.
+    options = {}
+    for part in re.split(rb'(?m)^[ \t]*(?:-\w,[ \t]*)?--(?=[\w-]+(?:[ \t]+<|[ \t]{2,}|[ \t]*\r?$))', help_text)[1:]:
+        name, *description = part.split(None, 1)
+        options[name] = description[0] if description else b''
+    return b'print' in options and all(b'stream-json' in options.get(key, b'')
+                                        for key in (b'input-format', b'output-format'))
+
+
+def cli_version(path, *, timeout=18, check=None):
+    command = claude_command(path)
+    stamps = []
+    for file in dict.fromkeys((command[0], str(path))):
+        stat = Path(file).stat()
+        stamps.append((stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns))
+    profile = (os.environ.get('USERPROFILE'), os.environ.get('HOME'), os.environ.get('CLAUDE_CONFIG_DIR'))
+    slot = _version_slot(tuple(command), tuple(stamps), profile)
+    args = [*command, '--version']
+    end = time.monotonic() + timeout
+
+    def interval():
+        if check is not None:
+            check()
+        left = end - time.monotonic()
+        if left <= 0:
+            raise subprocess.TimeoutExpired(args, timeout)
+        return min(.1, left) if check is not None else left
+
+    while not slot.lock.acquire(timeout=interval()):
+        pass
+    try:
+        if slot.value is not None:
+            return slot.value
+        with tempfile.TemporaryDirectory(prefix="wb-cli-check-") as tmp:
+            env = environment(tmp)
+            env.update(CLAUDE_CONFIG_DIR=str(Path(env['HOME'])/'.claude'),
+                       CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC='1', DISABLE_AUTOUPDATER='1')
+            rc, output, _ = _probe(args, tmp, env, interval)
+            match = re.search(rb'(?im)^[ \t]*(?:Claude Code[ \t]+v?(\d+\.\d+(?:\.\d+){0,3})|'
+                              rb'v?(\d+\.\d+(?:\.\d+){0,3})[ \t]+\(Claude Code\))[ \t]*\r?$', output)
+            if rc or not match:
+                raise RuntimeError('无法核实 Claude Code 身份或版本。请在终端检查 claude --version。')
+            version = (match[1] or match[2]).decode('ascii')
+            if tuple(map(int, version.split('.'))) < MIN_CLI:
+                raise RuntimeError('Claude Code '+version+' 版本过旧，需要 '+'.'.join(map(str, MIN_CLI))+
+                                   ' 或更高版本。请在终端运行 claude update 后重试。')
+            args = [*command, '--help']
+            rc, output, _ = _probe(args, tmp, env, interval)
+            if rc or not _stream_options(output):
+                raise RuntimeError('无法核实 Claude Code 双向 stream-json 能力。请在终端检查 claude --help。')
+        slot.value = version
+        return slot.value
+    finally:
+        slot.lock.release()
 
 
 def _windows_env(base, system, bash=None):
@@ -270,6 +391,65 @@ def _windows_env(base, system, bash=None):
     if bash:
         env.update(CLAUDE_CODE_GIT_BASH_PATH=str(bash), SHELL=str(bash), BASH_ENV="/dev/null")
     return env
+
+
+# Locations and machine facts which compilers, npm and .NET read directly.
+# None of these carries a credential or changes the model provider.
+_TOOL_ENV = ("PATHEXT", "SystemDrive", "ProgramData", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432",
+             "CommonProgramFiles", "CommonProgramFiles(x86)", "CommonProgramW6432", "ALLUSERSPROFILE",
+             "PUBLIC", "USERNAME", "USERDOMAIN", "COMPUTERNAME", "OS", "NUMBER_OF_PROCESSORS",
+             "PROCESSOR_ARCHITECTURE", "PROCESSOR_IDENTIFIER", "PROCESSOR_LEVEL", "PROCESSOR_REVISION")
+
+
+# Left in this process by its launcher, or by a Claude Code session which ran
+# that. They describe the parent process and are not settings of the user.
+_PARENT_ENV = frozenset((
+    "WB_PY", "WB_OPT", "WB_ACTION", "WB_ENTRY", "WB_CLAUDE_EXE", "WB_PANEL_RELEASE", "WB_PANEL_HIDDEN",
+    "NODEFAULTCURRENTDIRECTORYINEXEPATH", "__PYVENV_LAUNCHER__",
+    "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_CHILD_SESSION",
+    "CLAUDE_CODE_SESSION_ATTENDED", "CLAUDE_CODE_SSE_PORT", "CLAUDE_PROJECT_DIR", "CLAUDE_PID", "CLAUDE_EFFORT"))
+
+
+def terminal_env():
+    """The environment the same CLI would receive in the user's own terminal.
+
+    A trusted project follows Claude Code, so nothing is filtered here. The
+    published PATH only adds programs installed after the bridge was started.
+    """
+    env = {k: v for k, v in os.environ.items() if k.upper() not in _PARENT_ENV}
+    if not WINDOWS:
+        return env
+    folders = [p for p in env.get("PATH", "").split(";") if p.strip()]
+    seen = {os.path.normcase(p.strip().strip('"').rstrip("\\/")) for p in folders}
+    for folder in map(str, _path_dirs({"PATH": _installed_path()})):
+        name = os.path.normcase(folder.rstrip("\\/"))
+        if name not in seen:
+            seen.add(name)
+            folders.append(folder)
+    env["PATH"] = ";".join(folders)
+    if not env.get("CLAUDE_CODE_GIT_BASH_PATH"):
+        # Without Git Bash the CLI itself explains what it needs.
+        with contextlib.suppress(RuntimeError):
+            env["CLAUDE_CODE_GIT_BASH_PATH"] = str(binary("bash"))
+    return env
+
+
+def user_tools(env):
+    """Let the user's own CLI find the tools it finds in a terminal.
+
+    The bridge's system and Git folders stay first, so a user entry cannot
+    replace them. Relative, network and duplicate entries are dropped. The
+    published PATH also covers tools installed after the bridge was started.
+    """
+    folders = env["PATH"].split(";")
+    seen = {os.path.normcase(p) for p in folders}
+    for folder in _path_dirs({"PATH": os.environ.get("PATH", "") + ";" + _installed_path()}):
+        name = str(folder)
+        if os.path.normcase(name) not in seen:
+            seen.add(os.path.normcase(name))
+            folders.append(name)
+    extra = {k: os.environ[k] for k in _TOOL_ENV if os.environ.get(k)}
+    return dict(extra, PATH=";".join(folders))
 
 
 def environment(temp, *, cli=False):
@@ -310,6 +490,7 @@ class _Job:
         limits = Extended()
         limits.basic.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
         self.dll = dll
+        self._extended = Extended
         self.handle = dll.CreateJobObjectW(None, None)
         if not self.handle:
             raise ctypes.WinError(ctypes.get_last_error())
@@ -327,6 +508,19 @@ class _Job:
         if self.handle:
             self.dll.CloseHandle(self.handle)
             self.handle = None
+
+    def release(self):
+        """Stop owning the lifetime of descendants after a trusted CLI result."""
+        if not self.handle:
+            return
+        # This private job has only one limit, KILL_ON_JOB_CLOSE. Reset it
+        # before closing our last handle so the CLI's background tools survive.
+        limits = self._extended()
+        try:
+            if not self.dll.SetInformationJobObject(self.handle, 9, ctypes.byref(limits), ctypes.sizeof(limits)):
+                raise ctypes.WinError(ctypes.get_last_error())
+        finally:
+            self.close()
 
 
 # Keep descendants behind a one-byte startup gate until the Windows job owns
@@ -377,11 +571,22 @@ def spawn(args, **kwargs):
     return _gated(args, _Job, creationflags=subprocess.CREATE_NO_WINDOW, **kwargs)
 
 
-def close(proc):
+def close(proc, *, preserve=False):
     if proc.stdin:
         with contextlib.suppress(OSError, ValueError):
             proc.stdin.close()
     job = getattr(proc, "_wb_job", None)
+    if preserve:
+        # A validated terminal result transfers lifecycle decisions back to
+        # the native CLI. EOF requests a normal shutdown. A slow exit must
+        # neither block the next turn nor kill descendants in this job.
+        if job:
+            job.release()
+        try:
+            proc.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            threading.Thread(target=proc.wait, name="wb-cli-reap", daemon=True).start()
+        return
     try:
         proc.wait(timeout=1)
     except subprocess.TimeoutExpired:
@@ -433,7 +638,9 @@ def write(proc, data, deadline, check):
             raise errors[0]
     except BaseException:
         # Never leave a partial command in a live session after cancellation.
-        if not done.is_set():
+        # The pipe normally takes a message at once. Then only this turn has to
+        # be interrupted, not the process with its background commands.
+        if not done.wait(.3):
             job = getattr(proc, "_wb_job", None)
             if job:
                 job.close()
@@ -441,94 +648,3 @@ def write(proc, data, deadline, check):
                 proc.kill()
             thread.join(2)
         raise
-
-
-def _get(port, path):
-    c = http.client.HTTPConnection(LOCAL, port, timeout=5)
-    try:
-        c.request("GET", path)
-        r = c.getresponse()
-        if r.status != 200:
-            raise RuntimeError(f"本地 Ollama {path} 返回 HTTP {r.status}。请更新 Ollama 后重试。")
-        result = json.loads(r.read(65536))
-        if not isinstance(result, dict):
-            raise RuntimeError("本地 Ollama 服务回执无效。")
-        return result
-    finally:
-        c.close()
-
-
-@contextlib.contextmanager
-def daemon(exe, temp, model_dir, window="32768"):
-    """One isolated child. Never reuse or stop a running desktop Ollama."""
-    env = environment(temp)
-    with socket.socket() as sock:
-        sock.bind((LOCAL, 0))
-        port = sock.getsockname()[1]
-    env.update(OLLAMA_HOST=f"{LOCAL}:{port}", OLLAMA_MODELS=str(model_dir),
-               OLLAMA_NO_CLOUD="1", OLLAMA_NOPRUNE="1", OLLAMA_CONTEXT_LENGTH=str(window),
-               OLLAMA_NUM_PARALLEL="1", OLLAMA_MAX_LOADED_MODELS="1", OLLAMA_KEEP_ALIVE="5m")
-    log = Path(temp) / "ollama.log"
-    with log.open("wb") as output:
-        proc = spawn([exe, "serve"], cwd=temp, env=env,
-                     stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT)
-    try:
-        end = time.monotonic() + 45
-        while time.monotonic() < end:
-            if proc.poll() is not None:
-                raise RuntimeError(f"独立 Ollama 启动失败（退出码 {proc.returncode}）。请检查安装及模型目录。")
-            try:
-                version = _get(port, "/api/version").get("version")
-                break
-            except ConnectionRefusedError:
-                time.sleep(.15)
-        else:
-            raise RuntimeError("等待本机 Ollama 超时。")
-        status = _get(port, "/api/status")
-        if not version or (status.get("cloud") or {}).get("disabled") is not True or proc.poll() is not None:
-            raise RuntimeError("无法确认本机 Ollama 已关闭云功能。请更新 Ollama。")
-        yield port, version, proc
-    finally:
-        close(proc)
-
-
-def _progress(response, report):
-    last = None
-    while True:
-        line = response.readline(65537)
-        if not line or len(line) > 65536:
-            raise RuntimeError("模型下载中断，请检查网络和磁盘空间后重试。")
-        item = json.loads(line)
-        if not isinstance(item, dict) or "error" in item:
-            raise RuntimeError("Ollama 下载未完成，请检查模型服务网络和磁盘空间后重试。")
-        if item.get("status") == "success":
-            report("模型下载完成。")
-            return
-        total, current = item.get("total"), item.get("completed")
-        if type(current) is int and type(total) is int and 0 <= current <= total and total > 0:
-            pct = int(current * 100 / total)
-            marker = item.get("digest"), pct
-            if marker != last:
-                report(f"当前分片 {pct}%  {current/1048576:.0f} / {total/1048576:.0f} MiB")
-                last = marker
-
-
-def pull(model, report=print):
-    """Explicit setup-only operation. The runtime never downloads weights."""
-    if model not in SUPPORTED:
-        raise ValueError("仅支持本地 Qwen2.5 7B 和 14B。")
-    folder = models()
-    folder.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="wb-pull-") as temp:
-        with daemon(binary("ollama"), temp, folder) as (port, _, proc):
-            report("正在下载 " + model + "。")
-            c = http.client.HTTPConnection(LOCAL, port, timeout=300)
-            try:
-                c.request("POST", "/api/pull", json.dumps(dict(model=model, stream=True)),
-                          {"Content-Type": "application/json"})
-                r = c.getresponse()
-                if r.status != 200 or proc.poll() is not None:
-                    raise RuntimeError("无法从 Ollama 下载模型，请检查网络和磁盘空间。")
-                _progress(r, report)
-            finally:
-                c.close()

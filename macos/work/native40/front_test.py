@@ -13,26 +13,43 @@ import flow_test as flow
 from flow_test import http
 
 VIEW={'Read','Glob','Grep','AskUserQuestion'}
-FULL=VIEW|{'Bash','Write','Edit'}
-UPDATE='用户更新了要求，请以这条消息为准。\n'
+FULL=VIEW|{'Bash','Write','Edit','Task','Skill','Workflow'}
 
 # A gate keeps the first request open until the test explicitly releases it.
 # While waiting, handle native interrupt on stdin and record it before ack.
 # No real commands or API calls are issued, even for the permission test.
-PEER="""    if mode in ('front','front-permit','front-question','front-noack'):
+PEER="""    if mode in ('front','front-used','front-permit','front-question','front-noack','form-front','form-after-feedback'):
         import select,time
         record('front',session=sid)
         if option('--resume'):
             finish('fresh-result')
             return
+        if mode=='front-used':
+            tool_deadline=time.monotonic()+6
+            while not (root/'issue-tool').exists():
+                assert time.monotonic()<tool_deadline
+                time.sleep(.01)
+            send('assistant',session_id=sid,parent_tool_use_id=None,message=dict(content=[
+                dict(type='tool_use',id='read1',name='Read',input=dict(file_path='sample.txt'))]))
+            send('user',session_id=sid,parent_tool_use_id=None,message=dict(content=[
+                dict(type='tool_result',tool_use_id='read1',content='read-ok')]))
         deadline=time.monotonic()+6
         while not (root/'release').exists():
             assert time.monotonic()<deadline,'frontend did not signal the synthetic CLI'
             if select.select([sys.stdin],[],[],.015)[0]:
-                receive()
-                raise AssertionError('expected an interrupt, not queued input')
-        if mode=='front-permit':
+                # Both messages can already be in the stdin buffer, where
+                # select() no longer reports the second one.
+                for _ in range(2 if (root/'expect-two').exists() else 1):
+                    msg=receive()
+                    assert msg['type']=='user' and msg['session_id']==sid
+                    record('user',prompt=msg['message']['content'])
+                    print(json.dumps(dict(type='user',session_id=sid,uuid=msg['uuid'],isReplay=True,message=msg['message'])),flush=True)
+                finish('fresh-'+'result',every=True)
+                return
+        if mode in ('front-permit','form-after-feedback'):
             call('Bash',dict(command='pwd'))
+        if mode in ('form-front','form-after-feedback'):
+            call('AskUserQuestion',form(),2 if mode=='form-after-feedback' else 1)
         if mode=='front-question':
             call('AskUserQuestion',dict(questions=[dict(header='语言',question='选择语言？',multiSelect=False,
                  options=[dict(label='中文',description='第一项'),dict(label='英语',description='第二项')])]))
@@ -71,10 +88,11 @@ class Front(unittest.TestCase):
 
     def start(self,mode='front',tools=FULL,stream=True):
         self.fixture(mode)
-        text,self.card=self.send('可插话 你好',stream=stream)
+        text,self.card=self.send('/wb 可插话 你好',stream=stream)
         self.assertIsNotNone(self.card,text)
         q=http.question(self.card)
         self.assertEqual(q['header'],'前台插话')
+        self.assertNotRegex(q['question'],r'(?:三|3)\s*分钟')
         self.assertEqual([v['label'] for v in q['options']],['继续看回复','停止本轮'])
         self.until(lambda:self.state().session and self.rows('front'),'no verified CLI session')
         self.sid=self.rows('front')[0]['session']
@@ -112,15 +130,10 @@ class Front(unittest.TestCase):
         self.assertNotIn('original-result',text)
         self.assertEqual(text.count('fresh-result'),1,text)
         self.assertFalse(self.rows('error'))
-        # A resume after natural completion would pass a final-text-only test.
-        # Require an acknowledged interruption before the second process starts.
-        timeline=[json.loads(x)['kind'] for x in self.log.read_text().splitlines()]
-        self.assertEqual([x for x in timeline if x in ('args','interrupt','result')],
-                         ['args','interrupt','args','result'])
-        first,second=self.rows('args')
-        self.assertEqual(second,{**first,'resume':self.sid})
+        self.assertFalse(self.rows('interrupt'))
+        self.assertEqual(len(self.rows('args')),1)
         self.assertEqual(self.state().session,self.sid)
-        self.assertEqual([x['prompt'] for x in self.rows('user')],['你好',UPDATE+message])
+        self.assertEqual([x['prompt'] for x in self.rows('user')],['你好',message])
 
     def test_continue(self):
         self.start()
@@ -136,26 +149,19 @@ class Front(unittest.TestCase):
         self.assertEqual(len(self.rows('args')),1)
         self.assertFalse(self.rows('error'))
 
-    def test_interrupt_resume_and_duplicate(self):
+    def test_same_process_addition_and_duplicate(self):
         self.start()
         self.update('改为只解释接口')
         for choice in ('改为只解释接口','不同的要求'):
             self.answer(self.card,choice)
         self.f.idle()
-        self.assertEqual(len(self.rows('args')),2)
+        self.assertEqual(len(self.rows('args')),1)
         self.assertEqual(len(self.rows('user')),2)
-        self.assertEqual(len(self.rows('interrupt')),1)
+        self.assertFalse(self.rows('interrupt'))
 
     def test_structured_json_callback(self):
         self.start(stream=False)
         self.update('保留  空格。\n分为两段说明。',structured=True,stream=False)
-
-    def test_readonly_preserved(self):
-        _,q=self.send('选择模式')
-        self.answer(q,'只读')
-        self.start(tools=VIEW)
-        self.update('只说明计算逻辑')
-        self.assertEqual(self.state().mode,'只读')
 
     def foreign(self,sid,request,**kw):
         text,q=self.f.exchange(sid,request,card=self.card,choice='不应提交',**kw)
@@ -183,8 +189,9 @@ class Front(unittest.TestCase):
         text,q=self.f.exchange(self.s,self.r,client='unknown',card=self.card,choice='不应提交')
         self.assertIsNone(q,text)
         self.assertNotIn('original-result',text)
+        self.assertFalse(self.state().current.cancel.is_set())
         self.release()
-        self.f.idle()
+        self.completed(self.send('/wb 接回任务'))
         self.assertEqual(len(self.rows('user')),1)
         self.assertFalse(self.rows('fixture-ok'))
 
@@ -207,12 +214,17 @@ class Front(unittest.TestCase):
 
     def test_command_not_forwarded(self):
         self.start()
-        self.invalid(self.card,'!pwd')
+        self.invalid(self.card,'/clear')
 
-    def test_expired_front_card(self):
+    def test_plain_confirmation_is_a_prompt(self):
         self.start()
-        self.state().current.front_until=time.monotonic()-1
-        self.invalid(self.card,'用中文逐句说明')
+        self.update('确认')
+        self.assertFalse(self.rows('fixture-ok'))
+
+    def test_front_update_after_hours(self):
+        self.start()
+        self.f.advance(7200)
+        self.update('用中文逐句说明')
 
     def test_session_changed(self):
         self.start()
@@ -224,7 +236,21 @@ class Front(unittest.TestCase):
         self.release()
         turn=self.state().current
         self.assertTrue(turn.front_finished.wait(4),'original CLI still running with the card visible')
+        turn.thread.join(2)
+        self.assertFalse(turn.thread.is_alive(),'completed front card held a worker thread')
         self.assertEqual(self.state().receipt['status'],'complete')
+
+    def test_pickup_completed_front_after_hours(self):
+        self.finish_original()
+        previous=self.r
+        self.f.advance(7200)
+        self.assertIn('/wb 接回任务',self.send('/wb 任务进度')[0])
+        self.completed(self.send('/wb 接回任务'))
+        self.assertNotIn('original-result',self.send('/wb 接回任务')[0])
+        text,more=self.f.exchange(self.s,previous,card=self.card,choice='不再追加')
+        self.assertIsNone(more,text)
+        self.assertNotIn('original-result',text)
+        self.assertEqual(len(self.rows('user')),1)
 
     def test_completed_before_reply(self):
         self.finish_original()
@@ -236,10 +262,11 @@ class Front(unittest.TestCase):
         self.assertLess(text.index('original-result'),text.index('fresh-result'))
         self.assertFalse(self.rows('interrupt'))
         self.assertEqual([v['resume'] for v in self.rows('args')],[None,self.sid])
-        self.assertEqual(self.rows('user')[1]['prompt'],UPDATE+'继续分析新需求')
+        self.assertEqual(self.rows('user')[1]['prompt'],'继续分析新需求')
 
     def test_hot_reload_waits_for_visible_card(self):
         self.finish_original()
+        self.f.advance(7200)
         self.f.stage(flow.ENGINE)
         self.assertTrue(self.f.m.busy())
         self.assertFalse(self.f.m.scan(),'hot reload discarded the unread result')
@@ -247,19 +274,13 @@ class Front(unittest.TestCase):
         self.f.reload()
         self.assertEqual(self.state().session,self.sid)
 
-    def test_missing_interrupt_ack(self):
+    def test_followup_needs_no_interrupt_ack(self):
         self.start('front-noack')
-        text,q=self.answer(self.card,'不应重新启动')
-        self.assertIsNone(q,text)
-        self.f.idle()
-        self.assertEqual(len(self.rows('interrupt')),1)
-        self.assertEqual(len(self.rows('args')),1)
-        self.assertNotIn('fresh-result',text)
-        self.assertFalse(self.rows('error'))
+        self.update('不应重新启动')
 
     def test_front_requires_card_channel(self):
         self.fixture('front')
-        for prompt in ('开启插话','可插话 你好'):
+        for prompt in ('/wb 开启插话','/wb 可插话 你好'):
             text,q=self.f.exchange(self.s,http.rid(),text=prompt,tools=False)
             self.assertIsNone(q,text)
             self.assertIn('插话',text)
@@ -268,20 +289,20 @@ class Front(unittest.TestCase):
 
     def test_toggle_is_opt_in(self):
         self.fixture('front')
-        self.assertIn('开启插话',self.send('开启插话')[0])
+        self.assertIn('开启插话',self.send('/wb 开启插话')[0])
         _,self.card=self.send('你好')
         self.assertEqual(http.question(self.card)['header'],'前台插话')
         self.assertIn('Skill',self.rows('args')[0]['tools'])
         self.original()
-        self.assertIn('关闭插话',self.send('关闭插话')[0])
+        self.assertIn('关闭插话',self.send('/wb 关闭插话')[0])
         text,q=self.send('请继续')
         self.assertIsNone(q,text)
         self.assertIn('fresh-result',text)
         self.assertEqual([v['prompt'] for v in self.rows('user')],['你好','请继续'])
 
-    def test_auto_update_preserves_unslimmed_tools(self):
+    def test_auto_update_preserves_tools(self):
         self.fixture('front')
-        self.assertIn('开启插话',self.send('开启插话')[0])
+        self.assertIn('开启插话',self.send('/wb 开启插话')[0])
         _,self.card=self.send('你好')
         self.assertEqual(http.question(self.card)['header'],'前台插话')
         self.sid=self.state().session
@@ -291,11 +312,11 @@ class Front(unittest.TestCase):
 
     def test_duplicate_original_request(self):
         self.start()
-        _,q=self.f.exchange(self.s,self.r,text='可插话 你好')
+        _,q=self.f.exchange(self.s,self.r,text='/wb 可插话 你好')
         self.assertEqual(q,self.card)
         self.assertEqual(len(self.rows('args')),1)
         self.original()
-        text,q=self.f.exchange(self.s,self.r,text='可插话 你好')
+        text,q=self.f.exchange(self.s,self.r,text='/wb 可插话 你好')
         self.assertIsNone(q,text)
         self.assertEqual(len(self.rows('args')),1)
 
@@ -303,9 +324,60 @@ class Front(unittest.TestCase):
         self.start(mode)
         self.release()
         def pending():
-            job=getattr(self.state().current,'job',None)
-            return job and job.waiting_on=='permit-1'
+            turn=self.state().current
+            return turn and turn.waiting() and turn.job.waiting_on=='permit-1'
         self.until(pending,'native permission was blocked by the front card')
+
+    def cancel_hidden(self,mode):
+        self.pending_native(mode)
+        old=self.r
+        if mode=='form-front':
+            issued=self.state().current.pending
+            self.assertEqual(len(json.loads(issued['function']['arguments'])['questions']),4)
+        result=self.send('/wb 取消当前审批')
+        self.completed(result)
+        self.assertEqual(self.f.exchange(self.s,self.r,text='/wb 取消当前审批'),('',None))
+        self.f.exchange(self.s,old,card=self.card,choice='停止本轮')
+        response,=self.rows('response')
+        reply=response['answer']['response']
+        self.assertEqual((reply['behavior'],reply['toolUseID']),('deny','use-1'))
+        self.assertIs(reply['interrupt'],False)
+        self.assertNotIn('updatedInput',reply)
+        self.assertFalse(self.rows('fixture-ok'))
+        self.assertFalse(self.rows('interrupt'))
+
+    def test_cancel_hidden_form_keeps_receiving(self):
+        self.cancel_hidden('form-front')
+
+    def test_cancel_hidden_approval_keeps_receiving(self):
+        self.cancel_hidden('front-permit')
+
+    def test_feedback_retires_front_card_before_following_form(self):
+        self.pending_native('form-after-feedback')
+        old=self.r
+        code=self.state().current.reply_key
+        self.assertTrue(code)
+        self.assertIn('/wb 反馈 '+code,self.send('/wb 任务进度')[0])
+        note='/wb 反馈 '+code+' 不运行'
+        text,card=self.send(note)
+        self.assertIsNotNone(card,text)
+        specs=json.loads(card['function']['arguments'])['questions']
+        self.assertEqual([q['multiSelect'] for q in specs],[True,False,True,False])
+        self.assertEqual(self.f.exchange(self.s,self.r,text=note),(text,card))
+        self.f.exchange(self.s,old,card=self.card,choice='停止本轮')
+        self.assertEqual(len(self.rows('response')),1)
+        values=['Rust, Python, Go','详情','日志, 补充 A → B, C','仅允许本次']
+        raw='\n'.join(' · '+q['question']+' → '+v for q,v in zip(specs,values))
+        result=self.f.exchange(self.s,self.r,card=card,form_result=raw)
+        self.assertIn('original-result',result[0])
+        self.completed(result)
+        self.assertEqual(self.f.exchange(self.s,self.r,card=card,form_result=raw),('',None))
+        denied,answered=[row['answer']['response'] for row in self.rows('response')]
+        self.assertEqual((denied['behavior'],denied['toolUseID']),('deny','use-1'))
+        self.assertIs(denied['interrupt'],False)
+        self.assertIn('不运行',denied['message'])
+        self.assertEqual((answered['behavior'],answered['toolUseID']),('allow','use-2'))
+        self.assertEqual([row['name'] for row in self.rows('fixture-ok')],['AskUserQuestion'])
 
     def test_native_question_takes_priority(self):
         self.pending_native('front-question')
@@ -327,7 +399,7 @@ class Front(unittest.TestCase):
         self.assertFalse(self.rows('fixture-ok'))
         self.assertFalse(self.rows('interrupt'))
         self.assertEqual(len(self.rows('args')),1)
-        self.assertIn('拒绝',self.answer(q,'拒绝')[0])
+        self.assertIn('original-result',self.answer(q,'拒绝')[0])
         self.f.idle()
         self.assertFalse(self.rows('fixture-ok'))
         self.assertFalse(self.rows('error'))

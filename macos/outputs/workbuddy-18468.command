@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """One WorkBuddy-facing localhost listener. Reload only its adjacent private bridge."""
-import argparse, contextlib, hashlib, http.server, json, multiprocessing, os, re, signal
+import argparse, contextlib, hashlib, http.server, multiprocessing, os, re, signal
 import socket, stat, sys, tempfile, threading, time, types
 from pathlib import Path
 
@@ -37,10 +37,12 @@ def engine(path,rev,blob):
         raise ValueError('入口配置不兼容')
     if not issubclass(mod.API,http.server.BaseHTTPRequestHandler):raise TypeError('HTTP 协议不符')
     if not re.fullmatch('[A-Za-z0-9_.-]{1,32}',mod.VERSION):raise ValueError('版本字段不合法')
-    for name in ('One','AcceptanceStore','live_tree','State','Native','API','Output','route','chosen','_diagnostic'):
+    # The launcher keeps its own task records across a reload. An engine that
+    # needs a newer launcher changes a name here, so an older one refuses it.
+    for name in ('One','AcceptanceStore','live_tree','State','Native','API','Output','route','chosen','bridge_status'):
         if not callable(getattr(mod,name)):raise ValueError('缺少必要的桥接接口')
     # Verify the wire format, including the ability to produce a question card.
-    q=mod.card('模式','如何操作？',[('只读','仅查看'),('审批','确认后修改')])
+    q=mod.card('检查','如何操作？',[('继续','仅检查'),('取消','不作改动')])
     mime,body=mod.response('检查',q,True)
     if mime!='text/event-stream' or b'AskUserQuestion' not in body or b'[DONE]' not in body:
         raise ValueError('卡片协议不可用')
@@ -88,9 +90,20 @@ class Manager:
 
     def busy(self):
         if self.active:return True
+        catalog=getattr(self.one,'cc_thread',None)
+        if catalog is not None and catalog.is_alive():return True
         with self.one.guard:
-            return any(s.lock.locked() or (s.current is not None and s.current.thread.is_alive())
-                       for s in self.one.states.values())
+            # A native request can arrive after the foreground result. A
+            # hot reload must not close its only live response channel.
+            for channel in getattr(self.one,'live_sessions',{}).values():
+                if getattr(channel,'background_controls',None):return True
+            for state in self.one.states.values():
+                if state.lock.locked():return True
+                t=state.current
+                if t and t.thread.is_alive():return True
+                # Completed front-card output still belongs to this engine.
+                if getattr(t,'front_card',None) is not None and not t.cancel.is_set():return True
+            return False
 
     @contextlib.contextmanager
     def serving(self):
@@ -101,6 +114,12 @@ class Manager:
         try:yield pinned
         finally:
             with self.mutex:self.active-=1
+
+    def usable(self,state):
+        """Whether the running engine itself can still open this task's folder."""
+        try:self.current._scope(state,self.one)
+        except Exception:return False
+        return True
 
     def reject(self,rev,error):
         self.pending=None
@@ -128,20 +147,31 @@ class Manager:
                 return False
             if now-self.pending[1]<QUIET or self.busy():return False
             old=self.one
+            # A withdrawn tool card may still own a completed CLI
+            # reply. It is in the turn's queue until pickup, not in done.
+            if any(getattr(s.current,'shown_tool',None) is not None and not s.current.cancel.is_set()
+                   for s in old.states.values()):return False
             try:
                 mod=engine(self.path,rev,blob)
                 fresh=self.build(mod)
+                fresh.activity_notify=getattr(old,'activity_notify',None)
                 # Restore bindings and completed replies, never a pending permission.
                 for sid,s in old.states.items():
                     if self.store:
                         self.store.save(s)
-                        new=self.store.state(fresh,sid,s.meta)
+                        try:new=self.store.state(fresh,sid,s.meta)
+                        except Exception:
+                            # A deleted project folder says nothing about the new
+                            # engine. The saved record stays for that task's next use.
+                            if self.usable(s):raise
+                            self.event('reload_task_skipped')
+                            continue
                     else:
                         new=mod.State.__new__(mod.State)
                         new.__dict__.update(s.__dict__)
                         new.current=None
                     new.done=s.done.copy()
-                    new.planning=getattr(s,'planning',False)
+                    if hasattr(s,'activity'):new.activity=s.activity
                     fresh.states[sid]=new
                 fresh.faults=set(old.faults)
                 if source(self.path)[0]!=rev:raise ValueError('文件在检查期间变化')
@@ -189,9 +219,13 @@ def worker(listener,home,project,claude,port,model,key,acceptance):
     os.umask(0o077)
     signal.signal(signal.SIGTERM,lambda *_:sys.exit(0))
     m=Manager(ENGINE,home,project,claude,port,model,acceptance=acceptance)
+    # The terminal is the resident control surface. No command, AppleScript
+    # interpolation or extra OS permission is needed for a terminal alert.
+    m.one.activity_notify=lambda label:log(('\a' if sys.stdout.isatty() else '')+label)
     restart=False
     try:
         with Listener(listener,m,key) as server:
+            if acceptance:m.current._cc_startup(m.one)
             log('就绪 WB-HOT',PORT,LABEL,'进程',os.getpid(),'版本',m.rev[:12])
             log('仅监控同目录 workbuddy-live.command。正在生成或等待审批时，更新将延后。')
             while True:

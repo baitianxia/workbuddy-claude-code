@@ -2,7 +2,7 @@
 
 All HTTP bytes stay in memory. The Claude peer and desktop identity verdict
 are doubles. This suite never contacts a desktop, launches a child or runs
-a proposed command. An optional second argument exercises v31 hot migration.
+a proposed command.
 """
 from pathlib import Path
 from types import SimpleNamespace
@@ -19,11 +19,10 @@ import threading
 import time
 import unittest
 import uuid
+from engine_fixture import ENGINE
 
 HERE=Path(__file__).resolve().parent
 WATCH=HERE.parents[1]/'outputs/workbuddy-18468.command'
-ENGINE=WATCH.with_name('workbuddy-live.command')
-OLDER=None
 PEER=('127.0.0.1',46174)
 FORBIDDEN=[]
 
@@ -156,10 +155,9 @@ class Desktop:
         m._wb_peer_install=peer
 
         class Mock:
-            def __init__(self,turn,folder,extra):
+            def __init__(self,turn,folder):
                 self.turn=turn
                 self.folder=Path(folder)
-                self.extra=extra
                 self.resume=turn.st.session
                 self.session=self.resume or task_id()
             def run(self,prompt):
@@ -196,30 +194,36 @@ class Desktop:
         path.mkdir(parents=True,mode=0o700,exist_ok=True)
         return path
 
-    def proof_for(self,sid,request,project):
-        tree=json.dumps([dict(name='code.py',path=str(project/'code.py'))]).encode()
+    def proof_for(self,sid,request,project,name='code.py'):
+        tree=json.dumps([dict(name=name,path=str(project/name))]).encode()
         stamp=hashlib.sha256(tree).hexdigest()
         (self.proof/'trees'/(stamp+'.json')).write_bytes(tree)
         proof=dict(version=1,requests={request:dict(tree=stamp,createdAt=int(time.time()*1000))})
         (self.proof/(sid+'.json')).write_text(json.dumps(proof))
 
-    def exchange(self,sid,request,*,text='连接项目',project=None,card=None,choice=None,
+    def exchange(self,sid,request,*,text='hello',project=None,card=None,choice=None,
                  stream=True,client='workbuddy',tools=True,token='wb-local',expected=200,
-                 origin=False,structured=False):
+                 origin=False,structured=False,form_result=None):
         self.peer=client
         path=self.repo if project is None else project
-        raw='x'*43+'<user_info>\nWorkspace Folder: '+str(path)+'\n</user_info>\n<context>desktop</context>\n<user_query>'+text+'</user_query>'
+        raw=('<system-reminder data-role="user-context">\n<user_info>\nWorkspace Folder: '+str(path)
+             +'\n</user_info>\n</system-reminder>\n<context>desktop</context>\n<user_query>'+text+'</user_query>')
         messages=[dict(role='system',content='desktop'),dict(role='user',content=raw)]
         if card:
-            label=choice if choice is not None else self.mod.YES
-            title=question(card)['question']
             call=copy.deepcopy(card)
-            if structured:
-                args=json.loads(call['function']['arguments'])
-                args['answers']={title:label}
-                call['function']['arguments']=args
+            if form_result is None:
+                label=choice if choice is not None else self.mod.YES
+                title=question(card)['question']
+                if structured:
+                    args=json.loads(call['function']['arguments'])
+                    args['answers']={title:label}
+                    call['function']['arguments']=args
+                content=' · '+title+' → '+label
+            else:
+                assert choice is None and not structured
+                content=form_result
             messages.extend([dict(role='assistant',tool_calls=[call]),
-                             dict(role='tool',tool_call_id=card['id'],content=' · '+title+' → '+label)])
+                             dict(role='tool',tool_call_id=card['id'],content=content)])
         body=json.dumps(dict(model=self.mod.LABEL,stream=stream,messages=messages,
                              tools=[dict(type='function',function=dict(name='AskUserQuestion'))] if tools else []),
                         ensure_ascii=False).encode()
@@ -231,7 +235,8 @@ class Desktop:
         try:
             self.watch['Listener'].finish_request(SimpleNamespace(manager=self.m,key='wb-local'),request,PEER)
         finally:request.close()
-        return decode(bytes(request.sent),stream,expected)
+        self.last_wire=bytes(request.sent)
+        return decode(self.last_wire,stream,expected)
 
     def control(self,sid,request,action='stop',client='workbuddy'):
         self.peer=client
@@ -252,6 +257,14 @@ class Desktop:
         deadline=time.monotonic()+6
         while self.m.busy() and time.monotonic()<deadline:time.sleep(.015)
         if self.m.busy():raise AssertionError('turn remained active')
+
+    def advance(self,seconds):
+        # Only the isolated engine sees the delay. Test deadlines, queue
+        # polling and the simulated CLI remain on their real clocks.
+        prior=self.mod.time
+        self.mod.time=SimpleNamespace(**vars(time))
+        self.mod.time.monotonic=lambda:prior.monotonic()+seconds
+        self.mod.time.time=lambda:prior.time()+seconds
 
     def stage(self,engine):
         tmp=self.launcher/'staged.py'
@@ -283,7 +296,7 @@ class Messages(unittest.TestCase):
         ctx=private_home()
         root,fake=ctx.__enter__()
         self.addCleanup(ctx.__exit__,None,None,None)
-        self.f=Desktop(root,fake,OLDER if self._testMethodName.startswith('test_old_') else ENGINE)
+        self.f=Desktop(root,fake,ENGINE)
         self.addCleanup(self.close)
         self.sid=task_id()
         self.f.task(self.sid)
@@ -308,17 +321,13 @@ class Messages(unittest.TestCase):
         self.assertIn(contains,msg)
         return msg
     def state(self):return self.f.m.one.states[self.sid]
-    def connect(self,mode='跟随 Claude Code',stream=True):
-        before=len(self.f.history)
-        q=self.expect(self.msg('连接项目',stream=stream),'项目授权')
-        self.assertEqual([x['label'] for x in question(q)['options']],['仅对话','只读','跟随 Claude Code'])
-        self.assertIn(str(self.f.repo),question(q)['question'])
-        self.assertIsNone(self.state().origin)
-        self.final(self.answer(q,mode,stream=stream),mode)
-        self.assertEqual(len(self.f.history),before)
-        self.assertEqual(self.state().mode,mode)
-        self.assertEqual(self.state().origin,None if mode=='仅对话' else self.f.repo)
-        return q
+    def connect(self):
+        """A task which already works in its folder."""
+        self.final(self.msg('/wb 桥接状态'),str(self.f.repo))
+        s=self.state()
+        self.assertIsNone(s.origin)
+        s.origin,s.pin=self.f.repo,self.f.mod._identity(self.f.repo)
+        self.f.m.store.save(s)
     def offer(self):
         n=len(self.f.grants)
         q=self.expect(self.msg('demo-command'),'命令审批')
@@ -326,70 +335,128 @@ class Messages(unittest.TestCase):
         self.assertEqual([v['label'] for v in question(q)['options']],[self.f.mod.NO,self.f.mod.YES])
         return q
 
-    def test_project_and_status(self):
-        self.connect()
-        msg=self.final(self.msg('桥接状态'),self.f.mod.VERSION)
-        self.assertIn('跟随 Claude Code',msg)
-        self.assertFalse(self.f.history)
+    def test_folder_of_the_task_and_status(self):
+        self.final(self.msg('/wb 桥接状态'),str(self.f.repo))
+        self.assertIsNone(self.state().origin)
+        for text in ('first','second'):self.final(self.msg(text),'synthetic-output '+text)
+        self.assertEqual([row[:2] for row in self.f.history],[('first',self.f.repo),('second',self.f.repo)])
+        self.assertIn(str(self.f.repo),self.final(self.msg('/wb 桥接状态',stream=False),self.f.mod.VERSION))
         self.assertGreaterEqual(len(self.f.origins),3)
 
-    def test_previous_mode_requires_new_project_consent(self):
-        previous=self.connect()
-        request=self.r
-        state=self.state()
-        state.mode='逐次审批'
-        state.session=task_id()
-        state.extensions=True
-        self.f.m.store.save(state)
+    def test_document_only_folder(self):
+        folder=self.f.fake/'Documents/资料'
+        folder.mkdir(parents=True,mode=0o700)
+        (folder/'说明.txt').write_text('fixture')
+        self.f.proof_for(self.sid,rid(),folder,'说明.txt')
+        self.final(self.msg('hello',project=folder),'synthetic-output hello')
+        self.assertEqual(self.state().origin,folder)
+        self.assertEqual(self.f.history,[('hello',folder,None)])
+        self.f.proof_for(self.sid,rid(),self.f.other)
+        self.final(self.msg('second',project=folder))
+        self.assertEqual(len(self.f.history),1)
+
+    def check_unsupported_ledger(self,reason,**changes):
+        self.connect()
+        ledger=self.state().base/'ledger.json'
+        obj=json.loads(ledger.read_bytes())
+        obj.update(cli=task_id(),**changes)
+        original=json.dumps(obj).encode()
+        ledger.write_bytes(original)
         self.f.restart()
-        self.final(self.msg('桥接状态'),'未连接')
-        self.assertIsNone(self.state().session)
-        self.assertIsNone(self.state().origin)
-        self.assertFalse(self.state().extensions)
-        self.final(self.f.exchange(self.sid,request,card=previous,choice='跟随 Claude Code'))
-        self.assertIsNone(self.state().origin)
-        current=self.connect()
-        self.assertNotEqual(previous['id'],current['id'])
-
-    def test_read_only_json(self):
-        self.connect('只读',stream=False)
-        self.final(self.msg('hello',stream=False),'synthetic-output hello')
-        self.assertEqual(self.f.history,[('hello',self.f.repo,None)])
-        self.assertNotIn('Bash',self.f.mod._allowed(self.state()))
-        self.assertNotIn('Edit',self.f.mod._allowed(self.state()))
-
-    def test_chat_has_no_project(self):
-        self.connect('仅对话')
-        self.final(self.msg('hello'),'synthetic-output hello')
-        self.assertEqual(self.f.history[0][1],self.state().workspace)
-        self.assertNotIn('Read',self.f.mod._allowed(self.state()))
-
-    def test_no_desktop_signature(self):
-        self.final(self.msg('连接项目',client='unknown'))
+        self.final(self.msg('/wb 桥接状态'),reason)
+        self.assertNotIn(self.sid,self.f.m.one.states)
+        self.assertEqual(ledger.read_bytes(),original)
         self.assertFalse(self.f.history)
+
+    def test_damaged_ledger_cannot_resume(self):
+        self.check_unsupported_ledger('会话记录不完整，无法安全恢复。请新建任务。',pending_fork=['x',None])
+
+    def test_v1_ledger_cannot_resume(self):
+        self.check_unsupported_ledger('会话记录版本不受支持，请新建任务。',v=1)
+
+    def test_unverified_client_never_gets_the_folder(self):
+        self.final(self.msg('hello',client='unknown'),'synthetic-output')
+        self.assertEqual(self.f.history,[('hello',self.state().workspace,None)])
         self.assertIsNone(self.state().origin)
 
     def test_missing_task(self):
         self.sid=task_id()
-        self.final(self.msg('连接项目'))
-        self.assertFalse(self.f.history)
-        self.assertIsNone(self.state().origin)
-
-    def test_missing_question_capability(self):
-        self.final(self.msg('连接项目',tools=False))
-        self.assertFalse(self.f.history)
-        self.assertIsNone(self.state().origin)
+        self.final(self.msg('hello'),'synthetic-output')
+        self.assertEqual(self.f.history[0][1],self.state().workspace)
 
     def test_bad_key_and_browser_origin(self):
-        self.final(self.msg('连接项目',token='wrong',expected=403))
-        self.final(self.msg('连接项目',origin=True,expected=403))
+        self.final(self.msg('hello',token='wrong',expected=403))
+        self.final(self.msg('hello',origin=True,expected=403))
         self.assertFalse(self.f.history or self.f.origins or self.f.m.one.states)
 
     def test_mismatch_manifest(self):
         self.f.proof_for(self.sid,rid(),self.f.other)
-        self.final(self.msg('连接项目'))
+        self.final(self.msg('hello'),'synthetic-output')
+        self.assertEqual(self.f.history[0][1],self.state().workspace)
+
+    def empty_tree(self,request):
+        stamp=hashlib.sha256(b'[]').hexdigest()
+        (self.f.proof/'trees'/(stamp+'.json')).write_bytes(b'[]')
+        manifest=dict(version=1,requests={request:dict(tree=stamp,createdAt=1)})
+        (self.f.proof/(self.sid+'.json')).write_text(json.dumps(manifest))
+        group=self.f.proof.parent/'projects'/'desktop'
+        group.mkdir(parents=True,mode=0o700,exist_ok=True)
+        return group/(self.sid+'.jsonl')
+
+    def request_line(self,request,**changes):
+        row=dict(type='message',role='user',sessionId=self.sid,cwd=str(self.f.repo),
+                 providerData=dict(startsNewUserRequest=True,conversationRequestId=request))
+        row.update(changes)
+        return json.dumps(row).encode()+b'\n'
+
+    def test_empty_tree_clear_needs_current_request(self):
+        # WorkBuddy may still be publishing the new tree when the request arrives.
+        record=self.empty_tree(rid())
+        request=rid()
+        record.write_bytes(self.request_line(request))
+        self.final(self.f.exchange(self.sid,request,text='/cc-clear'),'synthetic-output /clear')
+        self.assertEqual(self.f.history,[('/clear',self.f.repo,None)])
+        self.final(self.msg('/cc-clear'),'未核实本次 WorkBuddy 请求来源')
+        self.assertEqual(len(self.f.history),1)
+
+    def test_empty_tree_does_not_infer_authority_from_text_or_another_task(self):
+        for change in (dict(cwd=str(self.f.other)),dict(sessionId=task_id()),dict(role='assistant'),
+                       dict(providerData={}),dict(type='summary')):
+            request=rid()
+            record=self.empty_tree(request)
+            record.write_bytes(self.request_line(request,content=request,**change))
+            self.final(self.f.exchange(self.sid,request,text='/cc-clear'),'无法核实')
         self.assertFalse(self.f.history)
-        self.assertIsNone(self.state().origin)
+
+    def test_empty_tree_large_record(self):
+        request=rid()
+        record=self.empty_tree(request)
+        record.write_bytes(b'x'*(4*1024*1024)+b'\n'+self.request_line(request))
+        self.final(self.f.exchange(self.sid,request),'synthetic-output')
+        self.assertEqual(self.state().origin,self.f.repo)
+
+    def test_empty_tree_rejects_ambiguous_incomplete_and_untrusted_records(self):
+        for case in ('missing','partial','duplicate','link','wrong-hash','wrong-tree','conflict','permissions'):
+            with self.subTest(case=case):
+                request=rid()
+                record=self.empty_tree(request)
+                line=self.request_line(request)
+                other=record.parent.parent/'other'/record.name
+                other.parent.mkdir(mode=0o700,exist_ok=True)
+                for p in (record,other):p.unlink(missing_ok=True)
+                if case!='missing':record.write_bytes(line)
+                if case=='partial':record.write_bytes(line[:-1])
+                if case=='duplicate':other.write_bytes(line)
+                if case=='link':
+                    record.rename(other)
+                    record.symlink_to(other)
+                if case=='wrong-hash':
+                    (self.f.proof/'trees'/(hashlib.sha256(b'[]').hexdigest()+'.json')).write_bytes(b'[ ]')
+                if case=='wrong-tree':self.f.proof_for(self.sid,request,self.f.other)
+                if case=='conflict':record.write_bytes(line+self.request_line(request,cwd=str(self.f.other)))
+                if case=='permissions':record.chmod(0o666)
+                self.final(self.f.exchange(self.sid,request,text='/cc-clear'),'无法核实')
+        self.assertFalse(self.f.history)
 
     def test_manifest_appears(self):
         self.connect()
@@ -454,12 +521,22 @@ class Messages(unittest.TestCase):
         self.final(self.answer(q,client='not-workbuddy'))
         self.final(self.answer(q))
         self.assertFalse(self.f.grants)
+        turn=self.state().current
+        self.assertTrue(turn.detached)
+        self.assertFalse(turn.cancel.is_set())
+        fresh=self.expect(self.msg('/wb 接回任务'),'命令审批')
+        self.assertNotEqual(q['id'],fresh['id'])
+        self.final(self.answer(q))
+        self.assertFalse(self.f.grants)
+        self.final(self.answer(fresh),'synthetic-output')
+        self.assertEqual(self.f.grants,[self.r])
+        self.assertEqual(len(self.f.history),1)
 
     def test_cancel_current_and_replay(self):
         self.connect()
         q=self.offer()
         old=self.r
-        self.final(self.msg('取消当前审批'),'取消')
+        self.final(self.msg('/wb 取消当前审批'),'取消')
         self.f.idle()
         self.final(self.f.exchange(self.sid,old,card=q))
         self.assertFalse(self.f.grants)
@@ -486,25 +563,7 @@ class Messages(unittest.TestCase):
         q=self.offer()
         self.final(self.answer(q,project=self.f.other))
         self.assertFalse(self.f.grants)
-        self.final(self.msg('取消当前审批'))
-
-    def test_detach_forgets_session(self):
-        self.connect()
-        self.final(self.msg('before'),'synthetic-output')
-        initial=self.state().session
-        self.assertTrue(initial)
-        q=self.expect(self.msg('断开项目'),'断开项目')
-        self.final(self.answer(q,self.f.mod.NO))
-        self.assertEqual(self.state().session,initial)
-        self.assertEqual(self.state().origin,self.f.repo)
-        q=self.expect(self.msg('断开项目'),'断开项目')
-        self.final(self.answer(q))
-        self.assertIsNone(self.state().origin)
-        self.assertIsNone(self.state().session)
-        self.f.restart()
-        self.final(self.msg('桥接状态'))
-        self.assertIsNone(self.state().origin)
-        self.assertIsNone(self.state().session)
+        self.final(self.msg('/wb 取消当前审批'))
 
     def test_reload_and_restart(self):
         self.connect()
@@ -517,7 +576,7 @@ class Messages(unittest.TestCase):
         self.assertFalse(self.f.m.scan(),'in-flight card must hold the reload')
         self.final(self.answer(q,self.f.mod.NO))
         self.f.reload()
-        self.final(self.msg('桥接状态'),self.f.mod.VERSION)
+        self.final(self.msg('/wb 桥接状态'),self.f.mod.VERSION)
         self.assertIsNone(self.state().current)
         self.assertEqual(self.state().session,session)
         self.final(self.f.exchange(self.sid,previous,card=q))
@@ -539,12 +598,11 @@ class Messages(unittest.TestCase):
         sid=self.sid
         self.sid=task_id()
         self.f.task(self.sid)
-        self.connect('只读')
+        self.connect()
         self.final(self.msg('second'),'synthetic-output')
         self.assertIsNone(self.f.history[-1][-1])
         self.assertNotEqual(self.state().session,session)
         self.sid=sid
-        self.assertEqual(self.state().mode,'跟随 Claude Code')
         self.assertEqual(self.state().session,session)
 
     def test_retired_commands_are_transparent(self):
@@ -555,47 +613,12 @@ class Messages(unittest.TestCase):
         self.assertFalse(self.f.grants)
 
 
-
-    def test_first_question_continues_once(self):
-        q=self.expect(self.msg('first'),'项目授权')
-        self.assertFalse(self.f.history)
-        self.final(self.answer(q,'跟随 Claude Code'),'synthetic-output first')
-        self.final(self.answer(q,'跟随 Claude Code'))
-        self.assertEqual(self.f.history,[('first',self.f.repo,None)])
-
-    def test_clear_context(self):
-        self.connect()
-        self.final(self.msg('first'),'synthetic-output')
-        previous=self.state().session
-        q=self.expect(self.msg('/clear'),'新建会话')
-        self.final(self.answer(q,self.f.mod.NO),'拒绝')
-        self.assertEqual(self.state().session,previous)
-        q=self.expect(self.msg('/clear'),'新建会话')
-        self.final(self.answer(q))
-        self.assertIsNone(self.state().session)
-        self.final(self.msg('second'),'synthetic-output')
-        self.assertEqual(self.f.history[-1],('second',self.f.repo,None))
-        self.assertNotEqual(self.state().session,previous)
-
     def test_context_compact_forward(self):
         self.connect()
-        self.final(self.msg('上下文'),'synthetic-output')
+        self.final(self.msg('/cc-context'),'synthetic-output')
         session=self.state().session
-        self.final(self.msg('压缩上下文 保留接口'),'synthetic-output')
+        self.final(self.msg('/compact 保留接口'),'synthetic-output')
         self.assertEqual(self.f.history,[('/context',self.f.repo,None),('/compact 保留接口',self.f.repo,session)])
-
-    def test_plan_and_resume(self):
-        self.connect()
-        self.final(self.msg('计划模式'),'计划')
-        self.assertTrue(self.state().planning)
-        self.assertNotIn('Bash',self.f.mod._allowed(self.state()))
-        self.assertNotIn('Edit',self.f.mod._allowed(self.state()))
-        self.f.restart()
-        self.final(self.msg('桥接状态'),'计划')
-        self.assertTrue(self.state().planning)
-        self.final(self.msg('退出计划模式'))
-        self.assertFalse(self.state().planning)
-        self.assertIn('Bash',self.f.mod._allowed(self.state()))
 
     def test_stale_after_restart(self):
         self.connect()
@@ -605,7 +628,7 @@ class Messages(unittest.TestCase):
         self.f.m.close()
         self.f.start()
         self.final(self.answer(q))
-        self.final(self.msg('桥接状态'))
+        self.final(self.msg('/wb 桥接状态'))
         self.assertEqual(self.state().session,previous)
         self.final(self.answer(q))
         self.assertFalse(self.f.grants)
@@ -622,36 +645,21 @@ class Messages(unittest.TestCase):
             self.assertNotIn(piece,data)
 
     def test_suspicious_slash_commands(self):
-        self.connect('只读')
-        self.final(self.msg('! echo synthetic'))
-        self.final(self.msg('/custom-skill'))
-        self.final(self.msg('启用扩展'))
+        self.connect()
+        self.final(self.msg('/wb 启用扩展'),'未识别')
         self.assertFalse(self.f.history)
-
-    def test_reject_displaced_project_card(self):
-        q=self.expect(self.msg('连接项目'),'项目授权')
-        backup=self.f.repo.with_name('old-a')
-        self.f.repo.rename(backup)
-        self.f.repo.mkdir()
-        (self.f.repo/'.git').mkdir()
-        try:
-            self.final(self.answer(q,'跟随 Claude Code'))
-            self.assertIsNone(self.state().origin)
-        finally:
-            (self.f.repo/'.git').rmdir()
-            self.f.repo.rmdir()
-            backup.rename(self.f.repo)
-
+        for text in ('/custom-skill','! echo synthetic'):self.final(self.msg(text),'synthetic-output '+text)
+        self.assertEqual([row[0] for row in self.f.history],['/custom-skill','! echo synthetic'])
 
     def test_interrupt_pending(self):
         self.connect()
         q=self.offer()
         old=self.r
-        self.final(self.msg('停止任务'),'中断')
+        self.final(self.msg('/wb 停止任务'),'中断')
         self.f.idle()
         self.final(self.f.exchange(self.sid,old,card=q))
         self.assertFalse(self.f.grants)
-        self.final(self.msg('/stop'),'没有')
+        self.final(self.msg('/wb 停止任务'),'没有')
 
     def test_control_approval(self):
         self.connect()
@@ -690,7 +698,7 @@ class Messages(unittest.TestCase):
 
     def test_interrupt_active(self):
         worker,request,out=self.active()
-        self.final(self.msg('/stop'),'中断')
+        self.final(self.msg('/wb 停止任务'),'中断')
         self.check_interrupted(worker,out)
 
     def test_http_control_active(self):
@@ -701,7 +709,7 @@ class Messages(unittest.TestCase):
         self.assertTrue(self.f.control(self.sid,request,'interrupt'))
         self.check_interrupted(worker,out)
 
-    def replay_stop(self,stopped,text='/stop',exact=True):
+    def replay_stop(self,stopped,text='/wb 停止任务',exact=True):
         fresh=self.offer()
         previous=self.state().current
         response=self.f.exchange(self.sid,stopped,text=text)
@@ -715,48 +723,48 @@ class Messages(unittest.TestCase):
 
     def test_stop_idle_replay(self):
         self.connect()
-        self.final(self.msg('/stop'),'没有')
+        self.final(self.msg('/wb 停止任务'),'没有')
         self.replay_stop(self.r)
 
     def test_stop_during_card_replay(self):
         self.connect()
         self.offer()
-        self.final(self.msg('停止任务'),'中断')
+        self.final(self.msg('/wb 停止任务'),'中断')
         self.f.idle()
-        self.replay_stop(self.r,'停止任务')
+        self.replay_stop(self.r,'/wb 停止任务')
 
     def test_stop_active_replay(self):
         worker,request,out=self.active()
-        self.final(self.msg('/stop'),'中断')
+        self.final(self.msg('/wb 停止任务'),'中断')
         stopped=self.r
         self.check_interrupted(worker,out)
         self.replay_stop(stopped)
 
     def test_stop_idle_cold_replay(self):
         self.connect()
-        self.final(self.msg('/stop'),'没有')
+        self.final(self.msg('/wb 停止任务'),'没有')
         stopped=self.r
         self.f.restart()
-        self.final(self.msg('桥接状态'),'跟随 Claude Code')
+        self.final(self.msg('/wb 桥接状态'),str(self.f.repo))
         self.replay_stop(stopped)
 
     def test_stop_active_cold_replay(self):
         worker,request,out=self.active()
-        self.final(self.msg('/stop'),'中断')
+        self.final(self.msg('/wb 停止任务'),'中断')
         stopped=self.r
         self.check_interrupted(worker,out)
         self.f.restart()
-        self.final(self.msg('桥接状态'),'跟随 Claude Code')
+        self.final(self.msg('/wb 桥接状态'),str(self.f.repo))
         self.replay_stop(stopped)
 
     def test_stop_hot_replay(self):
         self.connect()
-        self.final(self.msg('/interrupt'),'没有')
+        self.final(self.msg('/wb 停止任务'),'没有')
         stopped=self.r
         self.f.stage(ENGINE)
         self.f.reload()
-        self.final(self.msg('桥接状态'),'跟随 Claude Code')
-        self.replay_stop(stopped,'/interrupt')
+        self.final(self.msg('/wb 桥接状态'),str(self.f.repo))
+        self.replay_stop(stopped)
 
     def test_existing_request_cannot_become_stop(self):
         self.connect()
@@ -768,18 +776,15 @@ class Messages(unittest.TestCase):
         self.final(self.msg('previous'),'synthetic-output previous')
         old=self.r
         self.f.restart()
-        self.final(self.msg('桥接状态'),'跟随 Claude Code')
+        self.final(self.msg('/wb 桥接状态'),str(self.f.repo))
         self.replay_stop(old,exact=False)
 
-    def test_expired_approval_and_late_control(self):
+    def test_cancelled_approval_and_late_control(self):
         self.connect()
         old=self.offer()
         request=self.r
-        turn=self.state().current
-        self.assertEqual(self.f.mod.TTL,180)
-        self.assertTrue(0<turn.until-time.monotonic()<=180)
-        turn.until=time.monotonic()-1
-        self.final(self.answer(old))
+        self.f.advance(3600)
+        self.assertTrue(self.f.control(self.sid,request))
         self.f.idle()
         fresh=self.offer()
         self.final(self.f.exchange(self.sid,request,card=old))
@@ -789,48 +794,6 @@ class Messages(unittest.TestCase):
         self.final(self.answer(fresh),'synthetic-output')
         self.assertEqual(self.f.grants,[self.r])
 
-def old_upgrade(self,hot):
-    q=self.expect(self.msg('连接项目'),'项目授权')
-    legacy,=[x['label'] for x in question(q)['options'] if x['label'].startswith('逐次审批')]
-    self.final(self.answer(q,legacy),'逐次审批')
-    state=self.state()
-    self.assertEqual(state.origin,self.f.repo)
-    old_session=state.session=task_id()
-    self.f.m.store.save(state)
-    previous=self.r
-    if hot:
-        self.f.stage(ENGINE)
-        self.f.reload()
-    else:
-        self.f.m.close()
-        self.f.path.write_bytes(ENGINE.read_bytes())
-        self.f.start()
-    self.final(self.msg('桥接状态'),self.f.mod.VERSION)
-    self.assertIsNone(self.state().origin)
-    self.assertIsNone(self.state().session)
-    self.assertFalse(self.state().planning)
-    self.assertFalse(self.state().extensions)
-    self.final(self.f.exchange(self.sid,previous,card=q,choice=legacy))
-    self.assertIsNone(self.state().origin)
-    self.assertFalse(self.f.history)
-    fresh=self.connect()
-    self.assertNotEqual(q['id'],fresh['id'])
-    self.final(self.msg('fresh'),'synthetic-output fresh')
-    self.assertIsNone(self.f.history[-1][-1])
-    self.assertNotEqual(self.state().session,old_session)
-    path=self.state().base/'ledger.json'
-    self.assertEqual(json.loads(path.read_bytes())['v'],2)
-    self.f.restart()
-    self.final(self.msg('桥接状态'),'跟随 Claude Code')
-
-
 if __name__=='__main__':
-    if len(sys.argv)>1 and sys.argv[1].endswith('.command'):
-        ENGINE=Path(sys.argv.pop(1)).resolve(strict=True)
-    if len(sys.argv)>1 and sys.argv[1].endswith('.command'):
-        OLDER=Path(sys.argv.pop(1)).resolve(strict=True)
-        Messages.test_old_hot=lambda self:old_upgrade(self,True)
-        Messages.test_old_cold=lambda self:old_upgrade(self,False)
     sys.addaudithook(no_external)
     unittest.main()
-

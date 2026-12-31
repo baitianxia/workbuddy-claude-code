@@ -1,7 +1,9 @@
 """Launch the panel without coupling it to cmd.exe, and keep rollback usable."""
+import contextlib
 import json
 import os
 from pathlib import Path
+import runpy
 import sys
 import tempfile
 import unittest
@@ -77,12 +79,12 @@ class Shutdown(unittest.TestCase):
             self.assertFalse(other.requested())
             self.assertFalse(instance.existing(self.home))
 
-    def test_v45_panel_is_restored_for_manual_exit_only(self):
+    def test_missing_stop_event_prevents_uninstall_without_signalling_panel(self):
         with instance._Event(self.home, 'Panel', create=True) as legacy:
-            with self.assertRaisesRegex(RuntimeError, '旧版面板'):
+            with self.assertRaisesRegex(RuntimeError, '退出信号'):
                 with instance.shutdown(self.home, lambda: True, timeout=0):
                     self.fail('legacy panel was treated as stopped')
-            self.assertTrue(legacy.requested())
+            self.assertFalse(legacy.requested())
             self.assertTrue(instance.existing(self.home, show=False))
 
     def test_unresponsive_panel_timeout_prevents_cleanup(self):
@@ -109,6 +111,46 @@ class Shutdown(unittest.TestCase):
         with instance.shutdown(self.home, lambda: True):
             self.assertTrue(instance.existing(self.home, show=False))
         self.assertFalse(instance.existing(self.home))
+
+    def test_rollback_rechecks_panel_port_and_selection_after_consent(self):
+        release = self.home/'releases'/'previous'
+        data = dict(previous='previous', active='current')
+        for race in ('panel', 'maintenance', 'port', 'selection', None):
+            bridge = Mock()
+            bridge.port_free.return_value = True
+            panel = None
+            with self.subTest(race=race), patch.object(install, 'yes') as confirm, \
+                    patch.object(install, 'settings', return_value=data) as settings, \
+                    patch.object(install, 'activate') as switch, contextlib.ExitStack() as stack:
+                def consent(*_):
+                    nonlocal panel
+                    if race == 'panel':
+                        panel = stack.enter_context(instance.PanelEvent(self.home, create=True))
+                        self.assertTrue(panel.owner)
+                    elif race == 'maintenance':
+                        stack.enter_context(instance.maintenance(self.home))
+                    elif race == 'port':
+                        bridge.port_free.return_value = False
+                    elif race == 'selection':
+                        settings.return_value = dict(active='changed', previous='current')
+                    return True
+                confirm.side_effect = consent
+                def switch_locked(home, target):
+                    self.assertEqual(target, release)
+                    self.assertTrue(instance.existing(home, show=False))
+                    with self.assertRaises(RuntimeError), instance.maintenance(home):
+                        self.fail('concurrent maintenance during rollback')
+                switch.side_effect = switch_locked
+                if race:
+                    with self.assertRaises(RuntimeError):
+                        install.rollback(self.home, release, data, instance, bridge)
+                    switch.assert_not_called()
+                    if race == 'panel':
+                        self.assertFalse(panel.stop_requested())
+                else:
+                    install.rollback(self.home, release, data, instance, bridge)
+                    switch.assert_called_once()
+                confirm.assert_called_once()
 
     def upgrade(self, bridge):
         with instance.maintenance(self.home):
@@ -152,7 +194,7 @@ class Shutdown(unittest.TestCase):
                 self.assertEqual(bridge.port_free.call_count, 2)
                 self.assertTrue(instance.existing(home, show=False))
             with patch.object(instance.time,'sleep',side_effect=step), patch('builtins.input',return_value='y'), \
-                    patch.object(install,'packages'), patch.object(install,'addons'), \
+                    patch.object(install,'packages'), \
                     patch.object(install,'activate',side_effect=activate) as switch:
                 self.assertTrue(self.upgrade(bridge))
                 switch.assert_called_once()
@@ -161,7 +203,7 @@ class Shutdown(unittest.TestCase):
     def test_no_prompt_for_clean_install_or_after_uninstall(self):
         bridge = Mock()
         with patch('builtins.input') as prompt, patch.object(install,'packages'), \
-                patch.object(install,'addons'), patch.object(install,'activate') as activate:
+                patch.object(install,'activate') as activate:
             self.assertTrue(self.upgrade(bridge))
             with instance.shutdown(self.home, lambda: True):
                 pass
@@ -179,14 +221,29 @@ class Shutdown(unittest.TestCase):
         signal.assert_not_called()
         self.assertFalse(instance.existing(self.home,show=False))
 
-    def test_legacy_manual_exit_continues_setup_in_same_window(self):
-        with instance._Event(self.home,'Panel',create=True) as legacy:
-            def manual_exit(_):
-                self.assertTrue(legacy.requested())
-                legacy.close()
-            with patch.object(instance.time,'sleep',side_effect=manual_exit), instance.maintenance(self.home), \
-                    instance.pause_panel(self.home,lambda:True, timeout=0, before_stop=self.fail) as ready:
-                self.assertTrue(ready)
+    def test_missing_stop_event_aborts_setup_without_guessing_consent(self):
+        with instance._Event(self.home, 'Panel', create=True) as panel, instance.maintenance(self.home):
+            with self.assertRaisesRegex(RuntimeError, '退出信号'):
+                with instance.pause_panel(self.home, lambda: True, timeout=0, before_stop=self.fail):
+                    self.fail('panel without a stop event was ignored')
+            self.assertFalse(panel.requested())
+
+    def test_launchers_are_reproducible_without_overwriting_uninstall(self):
+        sync = runpy.run_path(str(WINDOWS.parent/'tools/package_windows.py'))['sync_launchers']
+        sync(WINDOWS, install.ACTIONS)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root/'01-Setup.cmd').write_bytes((WINDOWS/'01-Setup.cmd').read_bytes())
+            (root/'06-Uninstall.cmd').write_bytes(b'independent')
+            (root/'02-Start.cmd').write_bytes(b'stale')
+            with self.assertRaisesRegex(ValueError, '02-Start'):
+                sync(root, install.ACTIONS)
+            self.assertEqual((root/'02-Start.cmd').read_bytes(), b'stale')
+            sync(root, install.ACTIONS, write=True)
+            for entry in install.ACTIONS[:-1]:
+                path = entry + '.cmd'
+                self.assertEqual((root/path).read_bytes(), (WINDOWS/path).read_bytes())
+            self.assertEqual((root/'06-Uninstall.cmd').read_bytes(), b'independent')
 
 
 class Background(unittest.TestCase):
@@ -225,25 +282,22 @@ class Background(unittest.TestCase):
             self.assertFalse(instance.existing(self.home/'different'))
         self.assertFalse(instance.existing(self.home))
 
-    def test_rollback_accepts_only_complete_legacy_layout(self):
-        old = self.home/'releases'/'old'
-        install.mkdir(old)
-        install.mkdir(old/'app')
-        manifest = {}
-        for name in sorted(install.OLD_FILES):
-            data = (self.release/name).read_bytes()
-            (old/name).write_bytes(data)
-            manifest[name] = install.digest(data)
-        payload = json.dumps(manifest).encode()
-        (old/'manifest.json').write_bytes(payload)
-        legacy = old.rename(old.with_name(install.digest(payload)[:16]))
-        with self.assertRaises(ValueError):
-            install.review(legacy)
-        install.activate(self.home, legacy)
+    def test_retired_layouts_are_not_eligible_for_activation_or_rollback(self):
         install.activate(self.home, self.release)
-        self.assertEqual(install.prepare('rollback', self.home)[0], legacy)
-        install.activate(self.home, legacy)
-        self.assertEqual(install.selected(self.home, install.settings(self.home)), legacy)
-        (legacy/'app/engine.py').write_bytes(b'changed')
-        with self.assertRaises(ValueError):
-            install.selected(self.home, install.settings(self.home))
+        active = install.settings(self.home)
+        omitted = {'app/uninstall.py', '06-Uninstall.cmd'}
+        for missing in (omitted, omitted | {'app/instance.py', 'app/tray.py', '05-Background.cmd'}):
+            with self.subTest(missing=missing):
+                manifest = {name: install.digest((self.release/name).read_bytes())
+                            for name in sorted(install.FILES - missing)}
+                payload = json.dumps(manifest).encode()
+                legacy = install.mkdir(self.release.parent/install.digest(payload)[:16])
+                install.mkdir(legacy/'app')
+                for name in manifest:
+                    (legacy/name).write_bytes((self.release/name).read_bytes())
+                (legacy/'manifest.json').write_bytes(payload)
+                with self.assertRaisesRegex(ValueError, '文件清单不完整'):
+                    install.activate(self.home, legacy)
+                with self.assertRaisesRegex(ValueError, '文件清单不完整'):
+                    install.selected(self.home, dict(active=active['active'], previous=legacy.name), True)
+                self.assertEqual(install.settings(self.home), active)

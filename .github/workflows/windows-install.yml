@@ -4,6 +4,12 @@ on:
     branches: [main]
     paths:
       - 'windows/**'
+      - 'shared/**'
+      - 'macos/outputs/workbuddy-live.command'
+      - 'tools/sync_core.py'
+      - 'tools/package_windows.py'
+      - 'tests/fixtures/*.ndjson'
+      - 'tests/record_cli_fixture.py'
       - 'packages/*Windows*'
       - 'packages/SHA256SUMS'
       - 'tests/test_windows*.py'

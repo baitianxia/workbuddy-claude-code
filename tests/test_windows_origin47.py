@@ -32,7 +32,6 @@ class PeerIdentity(unittest.TestCase):
             self.verify.reset_mock()
             self.assertEqual(winorigin._signature_status(path), 'workbuddy')
             self.verify.assert_called_once_with(path)
-            self.assertTrue(winorigin._signed(path))
 
     def test_unsupported_paths_never_reach_the_signer(self):
         for relative in ('node.exe', 'WorkBuddy-app.exe', 'bin/5.13.1/WorkBuddy-app.exe',
@@ -43,35 +42,37 @@ class PeerIdentity(unittest.TestCase):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.touch()
                 self.assertIsNone(winorigin._image_layout(path))
-                self.assertFalse(winorigin._signed(path))
+                self.assertEqual(winorigin._signature_status(path), 'image')
         self.verify.assert_not_called()
 
     def test_failure_is_never_trusted_or_cached_as_success(self):
         for code, reason in ((10, 'signature'), (11, 'publisher'), (12, 'product'), (99, 'verifier')):
             with self.subTest(code=code):
                 self.verify.return_value = code
+                self.verify.reset_mock()
                 self.assertEqual(winorigin._signature_status(self.image), reason)
-                self.assertFalse(winorigin._signed(self.image))
+                self.assertEqual(winorigin._signature_status(self.image), reason)
+                self.assertEqual(self.verify.call_count, 2)
         self.verify.return_value = 0
-        self.assertTrue(winorigin._signed(self.image))
+        self.assertEqual(winorigin._signature_status(self.image), 'workbuddy')
 
     def test_cached_success_is_bound_to_unchanged_image(self):
-        self.assertTrue(winorigin._signed(self.image))
+        self.assertEqual(winorigin._signature_status(self.image), 'workbuddy')
         self.verify.reset_mock()
         self.verify.return_value = 11
-        self.assertTrue(winorigin._signed(self.image))
+        self.assertEqual(winorigin._signature_status(self.image), 'workbuddy')
         self.verify.assert_not_called()
         self.image.write_bytes(b'different image')
-        self.assertFalse(winorigin._signed(self.image))
+        self.assertEqual(winorigin._signature_status(self.image), 'publisher')
         self.assertTrue(self.verify.called)
-        self.assertFalse(winorigin._signed(self.launcher))
+        self.assertEqual(winorigin._signature_status(self.launcher), 'publisher')
 
     def test_replacement_during_verification_is_rejected(self):
         def replace(path):
             path.write_bytes(b'replaced while verifying')
             return 0
         self.verify.side_effect = replace
-        self.assertFalse(winorigin._signed(self.image))
+        self.assertEqual(winorigin._signature_status(self.image), 'path')
 
     def test_unverified_peer_cannot_access_or_disclose_task_data(self):
         sid, rid = str(uuid4()), uuid4().hex

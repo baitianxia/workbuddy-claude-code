@@ -1,10 +1,9 @@
 """One fixed loopback listener, local state and per-user credentials."""
-import contextlib, ctypes, http.client, json, os, re, secrets, socket, tempfile, threading, time
+import ctypes, http.client, json, os, re, secrets, socket, tempfile, threading, time
 from pathlib import Path
 import host, winfs, winproc
-from install import mkdir, write
+from install import mkdir
 CLI=winproc.CLI
-MODELS=winproc.SUPPORTED
 BASE='http://127.0.0.1:18468/v1'
 URL=BASE+'/chat/completions'
 LABEL=host.LABEL
@@ -12,13 +11,11 @@ _REQUEST_NOTES={
     'path':'请求路径不匹配，请核对 OpenAI 兼容接口地址。',
     'mismatch':'收到聊天请求，模型 ID 不匹配。请填 '+LABEL+'。',
     'probe_mismatch':'连接测试的模型 ID 不匹配。请填 '+LABEL+'。',
-    'probe':'收到连接测试或辅助请求。请在主聊天框发送「桥接状态」。',
+    'probe':'收到连接测试或辅助请求。请在主聊天框发送「/wb 桥接状态」。',
     'chat':'已收到主聊天请求，正在核验客户端。',
     'verified':'已收到主聊天请求，WorkBuddy 身份核验通过。',
-    'unverified':'已收到主聊天请求，身份核验未通过。请在聊天中查看「桥接状态」。',
+    'unverified':'已收到主聊天请求，身份核验未通过。请在聊天中查看「/wb 桥接状态」。',
 }
-def module():
-    return host.engine(host.ENGINE,*host.source(host.ENGINE))
 def protect(data,decode=False):
     # DPAPI CurrentUser. The key is never part of a command line, log or package.
     from ctypes import wintypes as w
@@ -47,31 +44,24 @@ def key(home):
     k=protect(winfs.read(path,8192,private=True),True).decode('ascii')
     if not re.fullmatch('[a-zA-Z0-9_-]{43}',k):raise RuntimeError('本地密钥不完整。')
     return k
-def offline(home,model=CLI):
-    if model!=CLI and model not in MODELS:raise ValueError('未知模型。')
-    mod=module()
-    if model==CLI:
-        from preflight import version
-        v=version('claude')
-        print('Claude Code '+v+'，现有 CLI 可以启动。')
-        if v=='2.1.77':print('已选用 2.1.77 兼容模式。转发 Claude Code 原生审批，不加载外部扩展或子代理。')
-    else:
-        mod.local_weights(model)
-        winproc.binary('ollama')
-    for exe in ('git','bash','claude'):winproc.binary(exe)
+def offline(home):
+    claude=winproc.binary('claude')
+    v=winproc.cli_version(claude)
+    print('Claude Code '+v+'，版本与双向 stream-json 参数检查通过。')
+    mod=host.engine(host.ENGINE,*host.source(host.ENGINE))
+    for exe in ('git','bash'):winproc.binary(exe)
     with tempfile.TemporaryDirectory(dir=home,prefix='test-') as tmp:
         path=Path(tmp)
         winfs.secure(path,directory=True,private=True)
         project=mkdir(path/'demo')
         with mod.AcceptanceStore(path/'s',project=project) as store:
-            b=mod.One(store.root,winproc.binary('claude'),1,project,model)
+            b=mod.One(store.root,claude,None,project,CLI)
             try:
                 b.store=store
                 state=store.state(b,'selfcheck',None)
                 store.save(state)
                 if store.state(b,'selfcheck',None).binding!=state.binding:raise RuntimeError('会话恢复检查失败。')
             finally:b.close()
-    if model!=CLI:mod.check_local(winproc.binary('claude'),model)
     return mod.VERSION
 def bind():
     s=socket.socket(socket.AF_INET,socket.SOCK_STREAM)
@@ -92,59 +82,9 @@ def probe(k):
         if r.status!=200 or json.loads(r.read(8192))['data'][0]['id']!=LABEL:
             raise RuntimeError('模型列表或连接密钥自检失败。')
     finally:c.close()
-def infer(m,port,model,home,stop):
-    # No desktop or user project is used by this diagnostic.
-    with tempfile.TemporaryDirectory(dir=home,prefix='probe-') as tmp:
-        b=m.One(tmp,winproc.binary('claude'),port,model=model)
-        try:
-            q={'model':LABEL,'messages':[dict(role='user',content='只回复大写英文单词 READY。不要使用工具。')]}
-            h={'X-Conversation-ID':'trial','X-Conversation-Request-ID':'probe'}
-            end=time.monotonic()+240
-            class Control:
-                def emit(self,text):pass
-                def check(self):
-                    if stop.is_set():raise m.Cancelled()
-                    if time.monotonic()>end:raise TimeoutError('本地推理超过四分钟。请先尝试 7B 或释放内存。')
-            ans,ask=b.dispatch(h,q,Control())
-            last=getattr(b.states['trial'],'last_model41',None)
-            if ask or not ans.strip() or not last or last[1]!=model:
-                raise RuntimeError('未获得 Claude Code 的本机模型回执。请检查内存、模型和 CLI 版本。')
-            return model
-        finally:b.close()
-def warmup(port,model,stop):
-    # Never show a green status on the basis of an installed manifest alone.
-    if model not in MODELS:raise ValueError('不支持的启动模型。')
-    done=threading.Event()
-    failure=[]
-    def load():
-        conn=http.client.HTTPConnection(host.HOST,port,timeout=180)
-        try:
-            req={'model':model,'prompt':'','stream':False,'keep_alive':'5m'}
-            conn.request('POST','/api/generate',json.dumps(req),{'Content-Type':'application/json'})
-            response=conn.getresponse()
-            data=json.loads(response.read(65536))
-            if response.status!=200 or not isinstance(data,dict) or data.get('model')!=model or data.get('done') is not True or data.get('error'):
-                raise ValueError('load')
-        except (OSError,ValueError,http.client.HTTPException) as exc:
-            failure.append(exc)
-        finally:
-            conn.close()
-            done.set()
-    worker=threading.Thread(target=load,daemon=True)
-    worker.start()
-    until=time.monotonic()+185
-    while not done.wait(.15):
-        if stop.is_set():return False
-        if time.monotonic()>=until:raise RuntimeError('模型加载超时，请释放内存后用 7B 重试。')
-    if failure:
-        raise RuntimeError('本机 Ollama 无法载入 '+model+'。请释放内存、检查显卡驱动或更新 Ollama，再用 7B 重试。') from None
-    return not stop.is_set()
 
 
-def serve(home,model,stop,notify,*,diagnostic=False):
-    if model!=CLI and model not in MODELS:raise ValueError('未知的运行方式。')
-    m=module()
-    if model!=CLI:m.local_weights(model)
+def serve(home,stop,notify,*,diagnostic=False):
     k=key(home)
     claude=winproc.binary('claude')
     for i in range(12):
@@ -153,52 +93,42 @@ def serve(home,model,stop,notify,*,diagnostic=False):
             if getattr(exc,'winerror',0) not in (10048,10013) or i==11:
                 raise RuntimeError('18468 端口被占用或未释放。请检查旧面板，稍后重试。') from exc
             if stop.wait(.4):return
-    with sock,tempfile.TemporaryDirectory(dir=home,prefix='run-') as tmp:
-        with contextlib.ExitStack() as stack:
-            port=None
-            if model!=CLI:
-                notify('starting','正在启动独立 Ollama，检查本地模式…')
-                port=stack.enter_context(m.server(winproc.binary('ollama'),tmp,model))
+    with sock:
+        if stop.is_set():return
+        data=mkdir(home/'cli-data')
+        sock.listen(32)
+        while not stop.is_set():
+            mgr=host.Manager(host.ENGINE,data,None,claude,None,CLI)
+            try:
+                def on_request(kind):
+                    if not stop.is_set() and kind in _REQUEST_NOTES:
+                        notify('request',time.strftime('%H:%M:%S')+'  '+_REQUEST_NOTES[kind])
+                listener=host.Listener(sock,mgr,k,on_request=on_request)
+                errors=[]
+                def test():
+                    try:probe(k)
+                    except Exception as e:errors.append(e)
+                check=threading.Thread(target=test,daemon=True)
+                check.start()
+                while check.is_alive() and not stop.is_set():listener.handle_request()
+                check.join(9)
+                if errors:raise errors[0]
                 if stop.is_set():return
-                notify('starting','正在加载 '+model+'，首次启动可能需要几分钟…')
-                if not warmup(port,model,stop):return
-            if stop.is_set():return
-            data=mkdir(home/('cli-data' if model==CLI else 'data'))
-            project=m._setup_live(data)
-            sock.listen(32)
-            while not stop.is_set():
-                mgr=host.Manager(host.ENGINE,data,project,claude,port,model)
-                try:
-                    def on_request(kind):
-                        if not stop.is_set() and kind in _REQUEST_NOTES:
-                            notify('request',time.strftime('%H:%M:%S')+'  '+_REQUEST_NOTES[kind])
-                    listener=host.Listener(sock,mgr,k,on_request=on_request)
-                    errors=[]
-                    def test():
-                        try:probe(k)
-                        except Exception as e:errors.append(e)
-                    check=threading.Thread(target=test,daemon=True)
-                    check.start()
-                    while check.is_alive() and not stop.is_set():listener.handle_request()
-                    check.join(9)
-                    if errors:raise errors[0]
-                    if stop.is_set():return
-                    if diagnostic:
-                        if model==CLI:
-                            notify('tested','本机连接、模型列表与密钥检查通过，未发送推理请求。')
-                            return
-                        notify('tested','已核实本机 18468 模型列表及密钥。正在测试真实推理…')
-                        result=infer(m,port,model,home,stop)
-                        notify('tested','Claude Code 已收到本机 '+result+' 的真实回复。')
-                        return
-                    notify('ready','就绪  ·  '+mgr.current.VERSION+'  ·  '+model+'  ·  127.0.0.1:18468')
-                    scanned=time.monotonic()
-                    while not stop.is_set():
-                        listener.handle_request()
-                        if time.monotonic()-scanned>=1.2:
-                            if mgr.scan():notify('ready','已热加载 '+mgr.current.VERSION+'  ·  '+model)
-                            scanned=time.monotonic()
-                        if mgr.one.closed and not mgr.active:break
-                    if not mgr.one.restart:break
-                finally:mgr.close()
-
+                if diagnostic:
+                    notify('tested','本机连接、模型列表与密钥检查通过，未发送推理请求。')
+                    return
+                def on_activity(label):
+                    if not stop.is_set():notify('activity',label)
+                mgr.one.activity_notify=on_activity
+                mgr.current._cc_startup(mgr.one,stop)
+                if stop.is_set():return
+                notify('ready','就绪  ·  '+mgr.current.VERSION+'  ·  '+CLI+'  ·  127.0.0.1:18468')
+                scanned=time.monotonic()
+                while not stop.is_set():
+                    listener.handle_request()
+                    if time.monotonic()-scanned>=1.2:
+                        if mgr.scan():notify('ready','已热加载 '+mgr.current.VERSION+'  ·  '+CLI)
+                        scanned=time.monotonic()
+                    if mgr.one.closed and not mgr.active:break
+                if not mgr.one.restart:break
+            finally:mgr.close()

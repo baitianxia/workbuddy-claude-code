@@ -12,7 +12,6 @@ from unittest.mock import patch
 WINDOWS = Path(__file__).resolve().parents[1] / 'windows'
 sys.path.insert(0, str(WINDOWS / 'app'))
 import install
-import media
 import winfs
 sys.path.pop(0)
 
@@ -36,8 +35,6 @@ class Installer(TestCase):
         self.assertEqual(install.digest(package.read_bytes()), digest)
         with ZipFile(package) as archive:
             expected = ['WorkBuddy-Windows/' + name for name in install.FILES | {'manifest.json'}]
-            offline = set(media.WHEELS) | {'pillow-LICENSE.txt', 'pypdf-LICENSE.txt'}
-            expected.extend('WorkBuddy-Windows/offline/' + name for name in offline)
             self.assertCountEqual(archive.namelist(), expected)
             archive.extractall(self.root)
         folder = self.root / 'WorkBuddy-Windows'
@@ -46,6 +43,22 @@ class Installer(TestCase):
             self.assertIsNone(install.prepare('check', self.home))
             release, _ = install.prepare('setup', self.home)
             self.assertEqual(install.review(release), install.review(WINDOWS))
+
+    def test_a_release_with_the_former_files_can_be_restored(self):
+        # 92 still had its own image and PDF reader.
+        bundle = self.root / 'former'
+        shutil.copytree(WINDOWS, bundle)
+        rows = install.json.loads((bundle / 'manifest.json').read_bytes())
+        for name in install.FORMER:
+            (bundle / name).write_bytes(b'former')
+            rows[name] = install.digest(b'former')
+        for extra, valid in (({}, True), ({'app/other.py': 'x'}, False)):
+            (bundle / 'manifest.json').write_bytes(install.json.dumps(dict(rows, **extra)).encode())
+            if valid:
+                self.assertTrue(install.review(bundle))
+            else:
+                with self.assertRaisesRegex(ValueError, '清单不完整'):
+                    install.review(bundle)
 
     def test_before_install(self):
         self.assertIsNone(install.prepare('check', self.home))

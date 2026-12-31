@@ -24,7 +24,7 @@ def panel_smoke(local, bundle):
     # Use the same checked panel code under a different release ID. Changing
     # only JSON whitespace makes activation and the rollback target observable.
     with tempfile.TemporaryDirectory(dir=local/'Temp') as tmp:
-        fixture = shutil.copytree(install.BUNDLE, Path(tmp)/'fixture', ignore=shutil.ignore_patterns('offline'))
+        fixture = shutil.copytree(install.BUNDLE, Path(tmp)/'fixture')
         with (fixture/'manifest.json').open('ab') as manifest:
             manifest.write(b'\n')
         initial = install.stage(fixture, home)
@@ -201,13 +201,13 @@ def main():
     # setup must discover it without a PATH entry, WinGet or a model runtime.
     node = Path(shutil.which('node.exe')).resolve(strict=True)
     npm = node.parent / 'node_modules/npm/bin/npm-cli.js'
-    for version in ('2.1.77','2.1.278'):
+    for version in ('2.1.278','2.1.318'):
         subprocess.run([node, npm, 'install', '--global', '--prefix', roaming / 'npm',
                         '--ignore-scripts', '--no-audit', '--no-fund', '--fetch-retries=1',
                         '--cache', temp / 'cache', '@anthropic-ai/claude-code@'+version],
                        timeout=125, check=True)
         subprocess.run(python + ['windows/app/install.py','check'], check=True)
-        subprocess.run(python + ['tests/windows_cli_smoke.py','--env-settings'], check=True, timeout=105,
+        subprocess.run(python + ['tests/windows_cli_smoke.py','--package','--env-settings'], check=True, timeout=105,
                        env=dict(os.environ, WB_EXPECTED_CLI=version))
     import tempfile, zipfile
     packages = Path(__file__).resolve().parents[1]/'packages'

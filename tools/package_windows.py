@@ -1,12 +1,11 @@
 """Build the Windows trial ZIP from the installer's allowlist."""
 import argparse
 import hashlib
-from io import BytesIO
 import json
 from pathlib import Path
 import re
 import runpy
-from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile, ZipInfo
+from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / 'windows'
@@ -17,35 +16,29 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def offline_files(archive, directory=None):
-    """Reuse verified wheels in the release, or import original files from the build directory."""
-    wheels = runpy.run_path(str(SRC / 'app/media.py'))['WHEELS']
-    files = {}
-    for name, expected in wheels.items():
-        path = 'offline/' + name
-        if directory:
-            data = (directory / name).read_bytes()
-        elif archive.exists():
-            with ZipFile(archive) as old:
-                data = old.read('WorkBuddy-Windows/' + path)
-        else:
-            raise SystemExit('Provide --wheels <directory> with the exact wheels listed in windows/app/media.py')
-        if sha(data) != expected:
-            raise ValueError('Unverified wheel: ' + name)
-        files[path] = data
-        with ZipFile(BytesIO(data)) as wheel:
-            licenses = [n for n in wheel.namelist() if n.endswith('.dist-info/licenses/LICENSE')]
-            if len(licenses) != 1:
-                raise ValueError('Missing license: '+name)
-            license_name = 'offline/' + name.split('-')[0] + '-LICENSE.txt'
-            license_text = wheel.read(licenses[0])
-            if files.setdefault(license_name, license_text) != license_text:
-                raise ValueError('Different license terms across wheels')
-    return files
+def sync_launchers(source, actions, *, write=False):
+    template = (source / '01-Setup.cmd').read_bytes()
+    marker = b'set "WB_ACTION=setup"'
+    if template.count(marker) != 1:
+        raise ValueError('Expected exactly one WB_ACTION in 01-Setup.cmd')
+    for entry in actions:
+        if entry in ('01-Setup', '06-Uninstall'):
+            continue
+        action = entry.split('-', 1)[1].lower().encode('ascii')
+        body = template.replace(marker, b'set "WB_ACTION=' + action + b'"')
+        path = source / (entry + '.cmd')
+        if path.is_symlink():
+            raise ValueError('Invalid launcher: ' + path.name)
+        if not path.exists() or path.read_bytes() != body:
+            if not write:
+                raise ValueError('Stale launcher: ' + path.name + '. Run package_windows.py --sync-launchers')
+            path.write_bytes(body)
 
 
-def build(directory=None):
+def build(*, regenerate=False):
+    runpy.run_path(str(ROOT / 'tools/sync_core.py'))['sync']()
     installer = runpy.run_path(str(SRC / 'app/install.py'))
+    sync_launchers(SRC, installer['ACTIONS'], write=regenerate)
     files = {name: (SRC / name).read_bytes() for name in sorted(installer['FILES'])}
     version = re.search(rb"VERSION='WB-LIVE-([0-9]+)-WIN'", files['app/engine.py']).group(1).decode()
     name = f'WorkBuddy-ClaudeCode-Windows-x64-{version}.zip'
@@ -54,13 +47,12 @@ def build(directory=None):
     (SRC / 'manifest.json').write_bytes(files['manifest.json'])
     installer['review'](SRC)
     archive = DEST / name
-    files.update(offline_files(archive, directory))
     with ZipFile(archive, 'w') as z:
         for path, data in sorted(files.items()):
             entry = ZipInfo('WorkBuddy-Windows/' + path)
             entry.create_system = 0
             entry.external_attr = 0x20
-            z.writestr(entry, data, compress_type=ZIP_STORED if path.endswith('.whl') else ZIP_DEFLATED)
+            z.writestr(entry, data, compress_type=ZIP_DEFLATED)
     with ZipFile(archive) as z:
         assert z.testzip() is None and len(z.infolist()) == len(files)
         for path, data in files.items():
@@ -75,5 +67,6 @@ def build(directory=None):
 
 if __name__ == '__main__':
     args = argparse.ArgumentParser()
-    args.add_argument("--wheels", type=Path)
-    build(args.parse_args().wheels)
+    args.add_argument("--sync-launchers", action="store_true", help="Regenerate launchers 02-05 before packaging")
+    options = args.parse_args()
+    build(regenerate=options.sync_launchers)

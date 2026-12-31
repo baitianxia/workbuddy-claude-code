@@ -9,8 +9,6 @@ import unittest
 from unittest.mock import patch
 
 D=Path(__file__).resolve().parent
-if (D/'suite'/'work'/'native32').is_dir():
-    D=D/'suite'/'work'/'native40'
 sys.path.insert(0,str(D.parent/'native32'))
 import flow_test as f
 from flow_test import http
@@ -42,40 +40,43 @@ class Grant(unittest.TestCase):
         self.assertFalse(self.rows('fixture-ok'))
         self.option(card)
         return card
-    def refused(self,card,label,**kw):
-        msg,new=self.literal(card,label,**kw)
+    def feedback(self,card,label,**kw):
+        notice,other=self.literal(card,label,**kw)
+        self.assertIsNone(other)
+        self.assertIn('接回任务',notice)
+        self.assertFalse(self.rows('response'))
+        _,picked=self.send('/wb 接回任务')
+        _,feedback=self.literal(picked,'拒绝并反馈')
+        msg,new=self.literal(feedback,label,**kw)
         self.assertIsNone(new,msg)
-        self.assertIn('未授权',msg)
+        self.assertIn('synthetic-done',msg)
+        reply,=self.rows('response')
+        result=reply['answer']['response']
+        self.assertEqual(result['behavior'],'deny')
+        self.assertEqual(result['message'],label)
+        self.assertIs(result['interrupt'],False)
         self.assertFalse(self.rows('fixture-ok'))
         self.assertFalse((self.f.repo/'sample.txt').exists())
-    def test_legacy_numbered_mode_is_not_a_grant(self):
-        self.answer(self.send('选择模式')[1],'仅对话')
-        for mode in ('跟随 Claude Code','只读'):
-            _,q=self.send('连接项目')
-            self.option(q,mode)
-            text,card=self.literal(q,mode+'·AB12CD')
-            self.assertIsNone(card)
-            self.assertIn('未授权',text)
-            self.assertIsNone(self.state().origin)
-    def test_mode_labels_preserve_readonly(self):
-        q=self.send('选择模式')[1]
-        text,_=self.literal(q,self.option(q,'只读'),structured=True)
-        self.assertIn('只读',text)
-        self.assertEqual(self.state().mode,'只读')
-        q=self.send('选择模式')[1]
-        self.literal(q,'跟随 Claude Code·012ABC')
-        self.assertEqual(self.state().mode,'只读')
     def test_old_approval_no_command(self):
-        self.refused(self.propose(),YES+'·ABC123')
+        self.feedback(self.propose(),YES+'·ABC123')
     def test_old_approval_no_edit(self):
-        self.refused(self.propose('edit'),YES+'·ABC123',structured=True,stream=False)
+        self.feedback(self.propose('edit'),YES+'·ABC123',structured=True,stream=False)
     def test_feedback_text_never_approves(self):
-        self.propose()
-        key=self.state().current.reply_key
-        self.assertTrue(key)
-        msg,_=self.send('反馈 '+key+' '+YES)
-        self.assertIn('未授权',msg)
-        self.assertFalse(self.rows('fixture-ok'))
+        for value in (YES,YES+'·请先只读核对','停止本轮','  👩‍💻 请先检查\r\n    只读  '):
+            with self.subTest(value=value):
+                self.propose()
+                key=self.state().current.reply_key
+                self.assertTrue(key)
+                msg,card=self.send('/wb 反馈 '+key+' '+value)
+                self.assertIsNone(card)
+                self.assertIn('synthetic-done',msg)
+                self.assertFalse(self.rows('fixture-ok'))
+                self.assertFalse(self.rows('interrupt'))
+                reply,=self.rows('response')
+                result=reply['answer']['response']
+                self.assertEqual(result['behavior'],'deny')
+                self.assertIs(result['interrupt'],False)
+                self.assertEqual(result['message'],value)
     def test_old_card_wrong_hidden_id(self):
         old=self.propose()
         old_rid=self.r
@@ -99,19 +100,19 @@ class Grant(unittest.TestCase):
         self.answer(q,'拒绝')
         self.assertFalse(self.rows('fixture-ok'))
     def test_equal_labels_do_not_cross_sessions(self):
+        left=self.propose()
         another=http.task_id()
         self.f.task(another)
-        _,left=self.send('选择模式')
-        _,right=self.f.exchange(another,self.r,text='连接项目')
+        _,right=self.f.exchange(another,self.r,text='请提出下一步。')
         self.assertNotEqual(left['id'],right['id'])
-        self.f.exchange(another,self.r,card=left,choice='跟随 Claude Code')
-        other=self.f.m.one.states[another]
-        self.assertIsNone(other.origin)
-        self.assertEqual(other.current.pending['id'],right['id'])
-        self.f.exchange(another,self.r,card=right,choice='只读')
-        self.assertEqual(other.mode,'只读')
-        self.assertEqual(self.state().mode,'跟随 Claude Code')
-        self.answer(left,'仅对话')
+        self.f.exchange(another,self.r,card=left,choice=YES)
+        self.assertFalse(self.rows('fixture-ok'))
+        self.assertEqual(self.f.m.one.states[another].current.pending['id'],right['id'])
+        self.f.exchange(another,self.r,card=right,choice=YES)
+        self.assertEqual(len(self.rows('fixture-ok')),1)
+        self.assertTrue(self.state().current.waiting())
+        self.answer(left,'拒绝')
+        self.assertEqual(len(self.rows('fixture-ok')),1)
     def test_replay_callback_no_repeat(self):
         q=self.propose()
         active=self.option(q)
@@ -136,31 +137,35 @@ class Grant(unittest.TestCase):
         self.assertEqual(self.state().current.pending['id'],q2['id'])
         self.literal(q2,first,structured=True)
         self.assertEqual(len(self.rows('fixture-ok')),2)
-    def test_old_label_cannot_clear_history(self):
-        self.fixture('echo')
-        self.send('你好')
-        prior=self.state().session
-        self.assertTrue(prior)
-        _,q=self.send('新建会话')
-        self.option(q)
-        self.literal(q,YES+'·AB12CD')
-        self.assertEqual(prior,self.state().session)
-        _,q=self.send('新建会话')
-        self.literal(q,self.option(q))
-        self.assertIsNone(self.state().session)
     def test_structured_answer(self):
         q=self.propose('edit')
         self.literal(q,self.option(q),structured=True,stream=False)
         self.assertEqual([r['name'] for r in self.rows('fixture-ok')],['Edit'])
-    def test_stale_number_cannot_become_feedback(self):
-        q=self.propose()
-        self.refused(q,'仅允许本次·0000000')
+    def test_feedback_prefix_never_grants_or_asks_again(self):
+        self.feedback(self.propose(),YES+'·请先只读核对')
     def test_reply_after_cancel(self):
         q=self.propose()
         rid=self.r
-        self.send('取消当前审批')
+        msg,_=self.send('/wb 取消当前审批')
+        self.assertNotIn('未收到当前卡片的有效选择',msg)
         self.f.exchange(self.s,rid,card=q,choice=self.option(q))
         self.assertFalse(self.rows('fixture-ok'))
+    def reissued(self,old,result):
+        msg,fresh=result
+        self.assertIsNone(fresh,msg)
+        self.assertIn('未授权',msg)
+        self.assertIn('/wb 接回任务',msg)
+        _,fresh=self.send('/wb 接回任务')
+        self.assertIsNotNone(fresh,msg)
+        self.assertNotEqual(old['id'],fresh['id'])
+        self.assertEqual(http.question(old),http.question(fresh))
+        self.literal(old,YES)
+        self.assertFalse(self.rows('response'))
+        self.assertFalse(self.rows('fixture-ok'))
+        self.assertFalse(self.rows('interrupt'))
+        self.assertIn('synthetic-done',self.literal(fresh,YES)[0])
+        self.assertEqual(len(self.rows('fixture-ok')),1)
+
     def test_modified_card_arguments(self):
         q=self.propose()
         before=self.option(q)
@@ -168,7 +173,7 @@ class Grant(unittest.TestCase):
         a=json.loads(bad['function']['arguments'])
         a['questions'][0]['options'][1]['description']='替换'
         bad['function']['arguments']=json.dumps(a,ensure_ascii=False)
-        self.refused(bad,before)
+        self.reissued(q,self.literal(bad,before))
     def test_conflicting_raw_and_structured(self):
         q=self.propose()
         before=self.option(q)
@@ -178,7 +183,8 @@ class Grant(unittest.TestCase):
             body['messages'][-1]['content']=body['messages'][-1]['content'].replace(' → '+before,' → 拒绝')
             return previous(headers,body,out)
         with patch.object(bridge,'dispatch',modify):
-            self.refused(q,before,structured=True)
+            result=self.literal(q,before,structured=True)
+        self.reissued(q,result)
     def test_duplicate_json_arguments(self):
         q=self.propose()
         label=self.option(q)
@@ -189,7 +195,39 @@ class Grant(unittest.TestCase):
             call['arguments']='{"questions":[],'+call['arguments'][1:]
             return previous(headers,body,out)
         with patch.object(bridge,'dispatch',modify):
-            self.refused(q,label)
+            result=self.literal(q,label)
+        self.reissued(q,result)
+    def test_storage_failure_cannot_consume_the_native_request(self):
+        q=self.propose()
+        current=self.state().current
+        with patch.object(self.f.m.one.store,'save',side_effect=OSError('fixture')):
+            text,card=self.literal(q,YES)
+        self.assertIsNone(card)
+        self.assertIn('接回任务',text)
+        self.assertTrue(current.waiting())
+        self.assertFalse(current.cancel.is_set())
+        self.assertFalse(self.rows('response'))
+        _,fresh=self.send('/wb 接回任务')
+        self.assertIsNotNone(fresh)
+        self.assertNotEqual(q['id'],fresh['id'])
+        self.assertIn('synthetic-done',self.literal(fresh,'拒绝')[0])
+        self.assertFalse(self.rows('fixture-ok'))
+        self.assertFalse(self.rows('interrupt'))
+    def test_broken_reply_without_tool_channel_requires_pickup(self):
+        q=self.propose()
+        current=self.state().current
+        text,card=self.literal(q,'',tools=False)
+        self.assertIsNone(card,text)
+        self.assertIn('接回任务',text)
+        self.assertTrue(current.waiting())
+        self.assertTrue(current.detached)
+        self.assertFalse(self.rows('response'))
+        self.assertFalse(self.rows('interrupt'))
+        _,fresh=self.send('/wb 接回任务')
+        self.assertNotEqual(q['id'],fresh['id'])
+        self.assertIn('synthetic-done',self.literal(fresh,YES)[0])
+        self.assertEqual(len(self.rows('fixture-ok')),1)
+
     def test_untrusted_peer_cannot_approve(self):
         q=self.propose()
         self.literal(q,self.option(q),client='unknown')

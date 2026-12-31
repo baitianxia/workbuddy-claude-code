@@ -145,18 +145,17 @@ def shutdown(home,port_free,timeout=30):
 
 @contextmanager
 def pause_panel(home,port_free,timeout=30,*,before_stop=None):
-    """Inside maintenance, stop only our panel and hold its event to exclude v45."""
+    """Hold the panel event during maintenance so another panel cannot start."""
     deadline=time.monotonic()+timeout
     # A concurrent new panel can still be constructing its stop event.
     probe_until=min(deadline,time.monotonic()+.4)
     requested=False
-    manual=False
     while True:
         with _Event(home,'Panel',create=True) as panel:
             if panel.owner:
                 while not port_free():
                     if (before_stop and not requested) or time.monotonic()>=deadline:
-                        raise RuntimeError('18468 仍被占用，请先退出旧版桥接或检查其他程序。')
+                        raise RuntimeError('18468 仍被占用，请先退出桥接或检查其他程序。')
                     time.sleep(.1)
                 yield True
                 return
@@ -173,15 +172,8 @@ def pause_panel(home,port_free,timeout=30,*,before_stop=None):
                         stop.signal()
                         requested=True
                     elif time.monotonic()>=probe_until:
-                        # Version 45 only supports restoring its control panel.
-                        panel.signal()
-                        if not before_stop:
-                            raise RuntimeError('请在旧版面板点击「退出」，再重新卸载。未删除文件。')
-                        print('请在旧版面板点击「退出」。安装窗口将等待两分钟，退出后自动继续。',flush=True)
-                        requested=manual=True
-                        deadline=time.monotonic()+120
+                        raise RuntimeError('未找到面板退出信号，请先退出桥接面板后重试。')
         if time.monotonic()>=deadline:
-            if manual:raise RuntimeError('旧版面板仍在运行，请点击「退出」后重新安装。')
             raise RuntimeError('等待桥接退出超时，请稍后重试。')
         time.sleep(.1)
 

@@ -3,7 +3,7 @@
 Validate the target through an open handle and hold the directory chain during
 reads. Never change a user's ACLs. The Unix branch is for regression tests.
 """
-from contextlib import contextmanager, ExitStack, suppress
+from contextlib import contextmanager, ExitStack
 from pathlib import Path, PureWindowsPath
 import os
 import re
@@ -168,9 +168,10 @@ if _WIN:
         finally:
             _freesec(desc)
 
-    def _winopen(p, directory, mode, private):
+    def _winopen(p, directory, mode, private, shared=False):
         # 0x02000000 BACKUP_SEMANTICS | 0x00200000 OPEN_REPARSE_POINT.
-        # No FILE_SHARE_DELETE. Never follow the last name of this open.
+        # No FILE_SHARE_DELETE, except for a file another program owns and
+        # may replace at any time. Never follow the last name of this open.
         access = 0x80 | (0 if mode == 'parent' else 0x20000)
         if mode == 'read':
             access |= 0x80000000
@@ -178,7 +179,7 @@ if _WIN:
             access |= 0xC0000000
         elif mode == 'append':
             access |= 4
-        h = _open(_LONG + str(p), access, 3, None,
+        h = _open(_LONG + str(p), access, 7 if shared else 3, None,
                   4 if mode in ('lock', 'append') else 3, 0x02200000, None)
         if h == _BAD:
             raise c.WinError(c.get_last_error())
@@ -206,8 +207,8 @@ if _WIN:
                     stack.callback(_close, _winopen(parent, True, 'parent', False))
             yield
 
-    def _openfd(path, mode, private):
-        h = _winopen(path, False, mode, private)
+    def _openfd(path, mode, private, shared=False):
+        h = _winopen(path, False, mode, private, shared)
         try:
             flags = {'read': os.O_RDONLY, 'lock': os.O_RDWR,
                      'append': os.O_WRONLY | os.O_APPEND}[mode]
@@ -246,7 +247,7 @@ def _inspect(p, directory, private, fd):
 
 
 @contextmanager
-def _guard(path, directory=False, private=False, mode='meta'):
+def _guard(path, directory=False, private=False, mode='meta', shared=False):
     p = _name(path)
     if directory and mode != 'meta':
         _deny()
@@ -256,7 +257,7 @@ def _guard(path, directory=False, private=False, mode='meta'):
                 fd = _winopen(p, directory, mode, private)
                 stack.callback(_close, fd)
             else:
-                fd = _openfd(p, mode, private)
+                fd = _openfd(p, mode, private, shared)
                 stack.callback(os.close, fd)
         else:
             flags = os.O_NOFOLLOW | os.O_NONBLOCK
@@ -277,6 +278,21 @@ def secure(path, directory=False, private=False):
         return info
 
 
+@contextmanager
+def command_directory(root, pin, *, user=False):
+    """Pin the verified WorkBuddy profile or project and its command directories."""
+    with ExitStack() as stack:
+        folder = _name(root)
+        _, info = stack.enter_context(_guard(folder, directory=True))
+        if _identity(info) != pin:
+            _deny()
+        for name in (('commands',) if user else ('.codebuddy', 'commands')):
+            folder = folder / name
+            folder.mkdir(mode=0o700, exist_ok=True)
+            stack.enter_context(_guard(folder, directory=True))
+        yield folder
+
+
 def listing(path, private=False):
     """Collect one level while the directory chain is pinned."""
     p = _name(path)
@@ -285,27 +301,16 @@ def listing(path, private=False):
 
 
 @contextmanager
-def scan(path):
+def reading(path, private=False, *, shared=False):
+    """Pin a file while reading it. A shared one may still be renamed or deleted."""
     p = _name(path)
-    with _guard(p, True) as (handle, _):
-        with os.scandir(p if _WIN else handle) as entries:
-            yield entries
-
-
-@contextmanager
-def reading(path, private=False, expected=None, parent_pin=None):
-    p = _name(path)
-    with _guard(p, private=private, mode='read') as (fd, info):
-        if expected is not None and tuple(expected) != signature(info):
-            _deny()
-        if parent_pin is not None and _identity(p.parent.lstat()) != parent_pin:
-            _deny()
+    with _guard(p, private=private, mode='read', shared=shared) as (fd, info):
         with os.fdopen(fd, 'rb', closefd=False) as stream:
             yield stream, info
 
 
-def read(path, limit, private=False, expected=None, parent_pin=None):
-    with reading(path, private, expected, parent_pin) as (stream, info):
+def read(path, limit, private=False, *, shared=False):
+    with reading(path, private, shared=shared) as (stream, info):
         if not 0 <= info.st_size <= limit:
             _deny()
         raw = stream.read(limit + 1)
@@ -350,31 +355,3 @@ def commit(tmp, target):
         else:
             os.replace(src, dst)
             os.fsync(handle)
-
-
-def target(folder, raw):
-    """Validate local file names before touching paths supplied by an agent."""
-    folder = _name(folder)
-    arg = Path(raw)
-    if _WIN and (arg.drive or arg.root) and not arg.is_absolute():
-        _deny()
-    p = _name(folder / arg)
-    if p != folder and folder not in p.parents:
-        _deny()
-    # Reparse points and 8.3 aliasing must be checked before tool approval.
-    parent = p
-    while not os.path.lexists(parent):
-        if parent == folder:
-            _deny()
-        parent = parent.parent
-    secure(parent, directory=parent.is_dir())
-    return p
-
-
-def cwd_matches(value, folder):
-    if not _WIN:
-        return value == str(folder)
-    try:
-        return checked_windows_path(value) == checked_windows_path(folder)
-    except (TypeError, ValueError):
-        return False

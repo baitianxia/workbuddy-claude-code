@@ -3,6 +3,7 @@ import os, queue, threading, webbrowser, ctypes
 import tkinter as tk
 from tkinter import messagebox, ttk
 import bridge
+from install import version
 def run(home,hidden=False):
     from instance import PanelEvent
     with PanelEvent(home,create=True) as event:
@@ -19,7 +20,7 @@ def _run(home,hidden,event):
         except (OSError,AttributeError):pass
     root=tk.Tk()
     if hidden:root.withdraw()
-    root.title('WorkBuddy  ×  Claude Code    |    Windows 试用版 49')
+    root.title('WorkBuddy  ×  Claude Code    |    Windows 试用版 '+version())
     root.configure(bg='#f4f6f8')
     root.option_add('*Font',('Microsoft YaHei UI',10))
     styles=ttk.Style()
@@ -42,11 +43,13 @@ def _run(home,hidden,event):
     status.grid(row=1,column=0,sticky='ew',pady=(3,12))
     received=label(work,'',color='#485973',size=9,wraplength=550)
     received.grid(row=7,column=0,sticky='ew',pady=(5,0))
+    activity=label(work,'',color='#00735d',size=9,wraplength=550)
+    activity.grid(row=8,column=0,sticky='ew')
     config=tk.Frame(work,bg='white',padx=14,pady=12)
     config.grid(row=2,column=0,sticky='ew')
     message=tk.StringVar(value='只把连接密钥填进 WorkBuddy 的 API Key 字段，请勿发到聊天里。')
     label(config,'工作目录跟随 WorkBuddy 当前任务',bold=True).grid(row=0,column=0,sticky='w')
-    label(config,'在 WorkBuddy「新建任务」的「选择分组」中选择本地文件夹。项目授权在聊天中确认。',
+    label(config,'在 WorkBuddy「新建任务」的「选择分组」中选择本地文件夹。权限以 Claude Code 自己的设置为准。',
           color='#546678',size=9,wraplength=550).grid(row=1,column=0,sticky='w',pady=(4,0))
     label(config,'聊天沿用本机 Claude Code 的服务提供方，可能联网并产生费用。',
           color='#546678',size=9,wraplength=550).grid(row=2,column=0,sticky='w',pady=(4,0))
@@ -61,14 +64,14 @@ def _run(home,hidden,event):
         if closing or current is not None:return
         stop.clear()
         enable(True)
-        received.config(text='' if diag else '等待主聊天请求。可在 WorkBuddy 发送「桥接状态」。')
+        received.config(text='' if diag else '等待主聊天请求。可在 WorkBuddy 发送「/wb 桥接状态」。')
         status.config(text='正在准备…',fg='#485973')
         def job():
             try:
                 if diag:
                     notify('starting','正在检查本机 Claude Code、端口和密钥，不发送对话。')
                     bridge.offline(home)
-                if not stop.is_set():bridge.serve(home,bridge.CLI,stop,notify,diagnostic=diag)
+                if not stop.is_set():bridge.serve(home,stop,notify,diagnostic=diag)
                 notify('done','本机连接自检通过。点击「启动」后到 WorkBuddy 发送消息。' if diag and not stop.is_set() else '服务已停止。')
             except Exception as exc:
                 if stop.is_set():
@@ -129,6 +132,14 @@ def _run(home,hidden,event):
         if event.requested():show()
         while not events.empty():
             k,text=events.get_nowait()
+            if k=='activity':
+                if current is not None and not closing:
+                    activity.config(text=text)
+                    popup=getattr(cleanup,'popup',None)
+                    if popup and root.state() in ('withdrawn','iconic'):
+                        try:popup(text)
+                        except (OSError,ValueError,ctypes.ArgumentError):pass
+                continue
             if k=='request':
                 if current is not None:received.config(text=text)
                 continue
@@ -136,6 +147,7 @@ def _run(home,hidden,event):
             if k=='error':show()
             if k in ('error','done'):
                 received.config(text='')
+                activity.config(text='')
                 current=None
                 if closing:root.destroy();return
                 enable(False)
@@ -144,7 +156,7 @@ def _run(home,hidden,event):
     root.protocol('WM_DELETE_WINDOW',root.withdraw)
     try:
         import tray
-        cleanup=tray.attach(root,show,closing_now)
+        cleanup=tray.attach(root,show)
     except Exception:cleanup=None
     root.after(150,start_it)
     root.after(100,poll)

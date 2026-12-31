@@ -5,7 +5,7 @@ import os
 _classes = {}
 
 
-def attach(root, show, quit_panel):
+def attach(root, show):
     """Return an idempotent cleanup function, or None if the tray is unavailable.
 
     Both buttons restore the panel. Quitting stays on the panel so a stray
@@ -67,7 +67,7 @@ def attach(root, show, quit_panel):
         nonlocal restore, retries
         if message == icon.message:
             # Mouse release, context menu, NIN_SELECT or NIN_KEYSELECT.
-            if lp & 0xffff in (0x202, 0x205, 0x7b, 0x400, 0x401):
+            if lp & 0xffff in (0x202, 0x205, 0x7b, 0x400, 0x401, 0x405):
                 restore = True
             return 0
         if message == taskbar:
@@ -116,6 +116,17 @@ def attach(root, show, quit_panel):
             destroy(icon.window)
         if unregister(name, instance):
             _classes.pop(name, None)
+
+    def popup(text):
+        if closed or not icon.window:return
+        # Preserve the shell's callback/tip flags for Explorer restarts.
+        balloon=Icon.from_buffer_copy(icon)
+        balloon.flags=0x10  # NIF_INFO
+        balloon.title='WorkBuddy × Claude Code'
+        balloon.info=text[:240]
+        balloon.infoFlags=1  # NIIF_INFO
+        notify(1,c.byref(balloon))  # NIM_MODIFY
+    cleanup.popup=popup
 
     try:
         # An invisible top-level window receives TaskbarCreated broadcasts;

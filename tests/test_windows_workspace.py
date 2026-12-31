@@ -6,6 +6,7 @@ import os
 from pathlib import Path, PureWindowsPath
 import sys
 from tempfile import TemporaryDirectory
+from threading import Lock
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -21,7 +22,7 @@ HOME = r'C:\Users\Example'
 PROJECT = HOME + r'\Documents\会议记录'
 
 
-def request(folder, text='连接项目', *, system=None):
+def request(folder, text='/wb 连接项目', *, system=None):
     meta = f'<env>\r\nWorking directory: {system}\r\n</env>' if system else 'desktop'
     info = f'<user_info>\nWorkspace Folder: {folder}\n</user_info>\n' if folder else ''
     return dict(model=engine.LABEL, tools=[dict(function=dict(name='AskUserQuestion'))],
@@ -43,28 +44,19 @@ class Paths(unittest.TestCase):
         user['content'].insert(0, dict(type='text', text=spoof))
         self.assertIsNone(winorigin.project_meta(body))
 
-    def test_unsafe_and_broad_paths(self):
+    def test_any_existing_folder_can_be_a_project(self):
         class Local(PureWindowsPath):
-            def resolve(self, strict=True):
-                return self
-        bridge = SimpleNamespace(temp=HOME+r'\AppData\Local\WBClaude\state')
-        def check(name, secure=winfs.secure):
-            with patch.object(winorigin,'Path', Local):
-                return winorigin.project_root(name, bridge, Local(HOME), {'node_modules'}, (),
-                                              HOME+r'\Apps\wbc\engine.py', secure)
-        def good(path, directory=False):
-            self.assertTrue(directory)
-        self.assertEqual(check(PROJECT, good), Local(PROJECT))
-        def linked(*args,**kwargs):
-            raise PermissionError('reparse')
-        self.assertIsNone(check(PROJECT, linked))
-        for name in (HOME, HOME+r'\.ssh\private', HOME+r'\.workbuddy\workspace\sessions',
-                     HOME+r'\Desktop', HOME+r'\AppData\Local\WBClaude', HOME+r'\Documents',
-                     HOME+r'\Apps', HOME+r'\Apps\wbc\child', HOME+r'\dir\node_modules\module',
-                     HOME+r'\dir\..\x', HOME+r'\path:stream', HOME+r'\dir\NUL',
-                     r'C:\Users\Other\folder', r'\\host\share\dir', r'\\?\C:\folder'):
-            with self.subTest(path=name):
-                self.assertIsNone(check(name, good))
+            def is_dir(self):
+                return 'missing' not in self.name
+        for name in (PROJECT, HOME, HOME+r'\Desktop', HOME+r'\.claude', 'D:\\', r'D:\work\app', r'E:\a\node_modules\b', r'\\nas\share\app',
+                     r'C:\Program Files (x86)\x', r'C:\Users\Other\folder'):
+            with self.subTest(path=name), patch.object(winorigin, 'Path', Local):
+                self.assertEqual(winorigin.project_root(name), Local(name))
+                self.assertEqual(winorigin.windows_path(name), name)
+        for name in (r'D:\missing', r'work\app', r'D:work', r'D:\a\..\b', r'D:\a:stream', r'D:\a\NUL', r'\\?\C:\a', r'\\.\C:', '', None, 7):
+            with self.subTest(path=name), patch.object(winorigin, 'Path', Local):
+                self.assertIsNone(winorigin.project_root(name))
+        self.assertTrue(PureWindowsPath('d:/Work/App') == PureWindowsPath(r'D:\work\app'))
 
 
 class Workspace(unittest.TestCase):
@@ -164,7 +156,7 @@ class Workspace(unittest.TestCase):
     def chat_fixture(self):
         # Native paths/ACL checks on Windows. On Unix substitute only the
         # Windows-to-local path mapping and desktop process attestation.
-        for name,value in (('_WIN_ORIGIN',True), ('REAL_HOME', self.home),
+        for name,value in (('REAL_HOME', self.home),
                            ('REAL_PROOF_ROOT', self.proof), ('_wb_peer_install',lambda h:self.peer)):
             self.enterContext(patch.object(engine,name,value))
         root = self.home/'Documents'
@@ -185,7 +177,7 @@ class Workspace(unittest.TestCase):
         bridge = engine.One(str(runtime), 'unavailable', None, model=engine.CLI)
         self.addCleanup(bridge.close)
         self.enterContext(patch.object(engine.winproc,'spawn',side_effect=AssertionError('unexpected CLI')))
-        def send(sid, rid, folder, card=None, *, text='连接项目', selected='只读', structured=None):
+        def send(sid, rid, folder, card=None, *, text='hello', selected='仅允许本次', structured=None):
             headers = {'x-conversation-id':sid,'x-conversation-request-id':rid,'x-agent-type':'main'}
             body = request(folder,text)
             if card:
@@ -202,71 +194,158 @@ class Workspace(unittest.TestCase):
             return bridge.dispatch(headers,body,channel)
         return bridge, paths, send
 
-    def test_main_chat_isolates_tasks_and_rechecks_approval(self):
+    def review(self):
+        """Every turn asks one question. Return the answers it gets."""
+        decisions = []
+        def operation(turn):
+            turn.enter_folder()
+            decisions.append(turn.approval('命令审批','运行样例命令？'))
+        self.enterContext(patch.object(engine.Turn,'execute',operation))
+        return decisions
+
+    def test_each_task_works_in_its_own_folder_without_a_question(self):
         bridge, paths, send = self.chat_fixture()
         second = str(uuid4())
         (self.sessions/second).mkdir()
         self.tree(paths[0])
         self.record(paths[1],sid=second)
+        with patch.object(engine,'Native') as native:
+            for sid, folder in ((self.sid, paths[0]), (second, paths[1])):
+                self.assertIsNone(send(sid,self.rid,folder)[1])
+                self.assertEqual(str(bridge.states[sid].origin), folder)
+                self.assertEqual((native.call_args.args[0].st, str(native.call_args.args[1])), (bridge.states[sid], folder))
+                self.assertTrue(native.call_args.args[0].desktop_proof)
+            self.assertEqual([call.args for call in native.return_value.run.call_args_list], [('hello',)]*2)
+            # Nobody else gets the folder, and a task never changes it.
+            self.peer = 'unverified'
+            with self.assertRaises(engine.Blocked):
+                send(self.sid,uuid4().hex,paths[0])
+            text, _ = send(str(uuid4()),uuid4().hex,paths[0])
+            self.assertIn('本次只能对话',text)
+            self.assertFalse(native.call_args.args[0].desktop_proof)
+            self.assertIsNone(native.call_args.args[0].st.origin)
+            self.peer = 'workbuddy'
+            self.record(paths[1],rid='0'*32)
+            with self.assertRaises(engine.Blocked):
+                send(self.sid,'0'*32,paths[1])
+
+    def test_a_card_answers_only_its_own_task(self):
+        bridge, paths, send = self.chat_fixture()
+        decisions = self.review()
+        second = str(uuid4())
+        (self.sessions/second).mkdir()
+        self.tree(paths[0])
+        self.record(paths[1],sid=second)
         requests = [(self.sid, self.rid, paths[0]), (second, self.rid, paths[1])]
-        cards=[]
-        for args in requests:
-            text, card = send(*args)
-            self.assertTrue(card,text)
-            question = json.loads(card['function']['arguments'])['questions'][0]
-            self.assertEqual(question['header'],'项目授权')
-            self.assertEqual([o['label'] for o in question['options']],['仅对话','只读','跟随 Claude Code'])
-            self.assertNotIn(card['id'],question['question'])
-            self.assertIn(args[2],question['question'])
-            self.assertIsNone(bridge.states[args[0]].origin)
-            cards.append(card)
+        cards = [send(*args)[1] for args in requests]
         self.assertNotEqual(cards[0]['id'],cards[1]['id'])
         with self.assertRaises(engine.Blocked):
             send(*requests[1],cards[0])
-        self.assertIsNone(bridge.states[second].origin)
+        self.assertEqual(decisions,[])
         send(*requests[0],cards[0])
-        self.assertEqual(str(bridge.states[self.sid].origin),paths[0])
-        self.assertEqual(bridge.states[self.sid].mode,'只读')
+        self.assertEqual(decisions,[True])
         self.record(paths[0],sid=second)
         with self.assertRaises(engine.Blocked):
             send(*requests[1],cards[1])
-        self.assertIsNone(bridge.states[second].origin)
+        self.assertEqual(decisions,[True])
 
     def test_plain_user_message_cannot_grant_but_matching_tool_answer_can(self):
         bridge, paths, send = self.chat_fixture()
+        decisions = self.review()
         args = self.sid,self.rid,paths[0]
         self.tree(paths[0])
         _,card = send(*args)
         other = uuid4().hex
         self.record(paths[0],rid=other)
-        for text in ('只读','跟随 Claude Code','仅允许本次'):
+        for text in ('允许','仅允许本次'):
             with self.subTest(text=text),self.assertRaises(engine.Blocked):
                 send(self.sid,other,paths[0],text=text)
-        state = bridge.states[self.sid]
-        self.assertIsNone(state.origin)
-        self.assertTrue(state.current.waiting())
-        send(*args,card,selected='跟随 Claude Code',structured='跟随 Claude Code')
-        self.assertEqual(state.mode,'跟随 Claude Code')
+        self.assertEqual(decisions,[])
+        self.assertTrue(bridge.states[self.sid].current.waiting())
+        send(*args,card,structured='仅允许本次')
+        self.assertEqual(decisions,[True])
 
-    def test_expired_card_cannot_grant(self):
+    def test_lost_callback_signature_requires_verified_pickup_and_fresh_card(self):
         bridge, paths, send = self.chat_fixture()
+        decisions = self.review()
+        self.tree(paths[0])
+        args = self.sid,self.rid,paths[0]
+        old = deepcopy(send(*args)[1])
+        state = bridge.states[self.sid]
+        self.peer = 'unverified'
+        with self.assertRaises(engine.Blocked):
+            send(*args, old)
+        self.assertFalse(state.current.cancel.is_set())
+        self.assertTrue(state.current.detached)
+        self.peer = 'workbuddy'
+        with self.assertRaises(engine.Blocked):
+            send(*args, old)
+        pickup = uuid4().hex
+        self.record(paths[0], rid=pickup)
+        args = self.sid,pickup,paths[0]
+        _,new = send(*args, text='/wb 接回任务')
+        self.assertNotEqual(new['id'], old['id'])
+        with self.assertRaises(engine.Blocked):
+            send(*args, old)
+        self.assertEqual(decisions,[])
+        send(*args, new)
+        self.assertEqual(decisions,[True])
+
+    def test_malformed_native_approval_requires_pickup_without_answering_or_replaying(self):
+        bridge, paths, send = self.chat_fixture()
+        args = self.sid, self.rid, paths[0]
+        self.tree(paths[0])
+        decisions = []
+        def operation(turn):
+            turn.job = SimpleNamespace(waiting_on='native-id', guard=Lock(), withdrawn=set())
+            turn.in_review = True
+            decisions.append(turn.approval('命令审批','运行样例命令？'))
+            return 'native-result'
+        with patch.object(engine.Turn,'execute',operation):
+            _, old = send(*args)
+            conflict = dict(selected='拒绝', structured='仅允许本次')
+            with self.assertRaisesRegex(engine.Blocked,'接回任务'):
+                send(*args, old, **conflict)
+            self.assertTrue(bridge.states[self.sid].current.detached)
+            self.assertEqual(decisions,[])
+            with self.assertRaises(engine.Blocked):
+                send(*args, old, **conflict)
+            pickup = uuid4().hex
+            self.record(paths[0],rid=pickup)
+            args = self.sid,pickup,paths[0]
+            _, fresh = send(*args, text='/wb 接回任务')
+            self.assertNotEqual(old['id'],fresh['id'])
+            self.assertEqual(old['function'],fresh['function'])
+            with self.assertRaises(engine.Blocked):
+                send(*args, old, selected='仅允许本次')
+            self.assertTrue(bridge.states[self.sid].current.waiting())
+            self.assertEqual(decisions,[])
+            self.assertEqual(send(*args, fresh, selected='仅允许本次'),('native-result',None))
+            self.assertEqual(decisions,[True])
+
+    def test_a_card_remains_bound_after_hours(self):
+        bridge, paths, send = self.chat_fixture()
+        decisions = self.review()
         args = self.sid,self.rid,paths[0]
         self.tree(paths[0])
         _,card = send(*args)
         state = bridge.states[self.sid]
-        state.current.until = 0
-        with self.assertRaises(engine.Blocked):
+        later = state.current.started + 7200
+        with patch.object(engine, 'time', SimpleNamespace(monotonic=lambda:later)):
+            self.assertTrue(state.current.waiting())
+            self.assertEqual(decisions,[])
             send(*args,card)
-        self.assertIsNone(state.origin)
+        self.assertEqual(decisions,[True])
 
-    def test_cancelled_card_cannot_grant_or_be_reused_on_same_project(self):
+    def test_cancelled_card_cannot_grant_or_be_reused_in_the_same_task(self):
         bridge, paths, send = self.chat_fixture()
+        decisions = self.review()
         args = self.sid,self.rid,paths[0]
         self.tree(paths[0])
         _,old = send(*args)
         other = uuid4().hex
         self.record(paths[0],rid=other)
-        send(self.sid,other,paths[0],text='取消审批')
+        send(self.sid,other,paths[0],text='/wb 取消当前审批')
         with self.assertRaises(engine.Blocked):
             send(*args,old)
         fresh = self.sid,uuid4().hex,paths[0]
@@ -275,9 +354,9 @@ class Workspace(unittest.TestCase):
         self.assertNotEqual(old['id'],new['id'])
         with self.assertRaises(engine.Blocked):
             send(*fresh,old)
-        self.assertIsNone(bridge.states[self.sid].origin)
+        self.assertEqual(decisions,[])
         send(*fresh,new)
-        self.assertEqual(bridge.states[self.sid].mode,'只读')
+        self.assertEqual(decisions,[True])
 
     def test_approval_is_bound_to_action_and_consumer_even_with_identical_labels(self):
         bridge, paths, send = self.chat_fixture()

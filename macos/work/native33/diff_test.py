@@ -1,16 +1,13 @@
 """Read-only approval preview tests, isolated synthetic files only."""
 from pathlib import Path
-import sys,json,unittest,tempfile,types,os
+import sys,json,unittest,tempfile,os
 from unittest.mock import patch
 
 D=Path(__file__).resolve().parent
-target=Path(sys.argv.pop(1)) if len(sys.argv)>1 and sys.argv[1].endswith('.command') else None
-engine=target or D/'base.command'
-m=types.ModuleType('wb_preview_test')
-m.__file__=str(engine)
-exec(compile(engine.read_bytes(),str(engine),'exec'),vars(m))
-if target is None:
-    exec(compile((D/'diff.py').read_bytes(),'diff.py','exec'),vars(m))
+sys.path.insert(0,str(D.parent/'native32'))
+from engine_fixture import load_engine
+
+m=load_engine()
 
 
 class Preview(unittest.TestCase):
@@ -25,7 +22,7 @@ class Preview(unittest.TestCase):
 
     def view(self,name,**kwargs):
         original=json.dumps(kwargs,ensure_ascii=False,indent=2)
-        body,brief=m.approval_view(self.folder,name,kwargs,original)
+        body,brief=m.approval_view(self.folder,name,kwargs)
         self.assertEqual(json.dumps(kwargs,ensure_ascii=False,indent=2),original)
         self.assertNotIn('\n',brief)
         self.assertLessEqual(len(brief),150)
@@ -59,27 +56,26 @@ class Preview(unittest.TestCase):
         self.file.write_text('value\nvalue\n')
         body,short=self.edit(old='value',new='new',replace_all=True)
         self.assertIn('-value\n-value\n+new\n+new\n',body)
-        self.assertIn('replace_all',body)
         self.assertIn('+2 / −2',short)
 
     def test_non_unique(self):
         self.file.write_text('value\nvalue\n')
         body,short=self.edit(old='value',new='new')
-        self.assertIn('仅参数',short)
+        self.assertNotIn('−',short)
         self.assertIn('old_string',body)
         self.assertNotIn('@@',body)
         self.file.write_text('aaa')
-        self.assertIn('仅参数',self.edit(old='aa',new='X')[1])
+        self.assertNotIn('@@',self.edit(old='aa',new='X')[0])
 
     def test_missing_match(self):
         body,short=self.edit(old='nope')
-        self.assertIn('仅参数',short)
+        self.assertNotIn('−',short)
         self.assertIn('new_string',body)
         self.assertNotIn('eleven',body)
 
     def test_missing_edit_nonempty(self):
         body,short=self.edit(path='no.py')
-        self.assertIn('仅参数',short)
+        self.assertNotIn('−',short)
         self.assertNotIn('/dev/null',body)
 
     def test_creation_edit(self):
@@ -120,21 +116,19 @@ class Preview(unittest.TestCase):
         body,short=self.edit(old='before\nnext',new='after\nnext')
         self.assertIn('-before\n+after\n next',body)
         self.assertNotIn('\r',body)
-        self.assertIn('old_string',body)
         self.assertEqual(self.file.read_bytes(),b'before\r\nnext\r\n')
 
     def test_multi(self):
         edits=[dict(old_string='five',new_string='middle'),dict(old_string='middle',new_string='last')]
         body,short=self.view('MultiEdit',file_path='calc.py',edits=edits)
         self.assertIn('-five\n+last',body)
-        self.assertIn('middle',body)
         self.assertIn('+1 / −1',short)
         self.assertIn('five',self.file.read_text())
 
     def test_partial_multi(self):
         edits=[dict(old_string='five',new_string='middle'),dict(old_string='oops',new_string='last')]
         body,short=self.view('MultiEdit',file_path='calc.py',edits=edits)
-        self.assertIn('仅参数',short)
+        self.assertNotIn('−',short)
         self.assertNotIn('@@',body)
 
     def test_notebook(self):
@@ -151,17 +145,20 @@ class Preview(unittest.TestCase):
         self.assertIn('列出行数',body)
         self.assertIn('↵',short)
 
+    def test_bash_windows_line_endings(self):
+        command='echo first\r\necho second'
+        body,short=self.view('Bash',command=command)
+        self.assertIn(command,body)
+        self.assertEqual(short,'echo first ↵ echo second')
+
     def test_bash_fences(self):
         cmd='echo "\x60\x60\x60\x60"'
         body,short=self.view('Bash',command=cmd)
         self.assertIn('\x60'*5+'bash\n'+cmd+'\n'+'\x60'*5,body)
 
-    def test_blank_command_blocked(self):
-        with self.assertRaises(m.Blocked):self.view('Bash',command=' \t ')
-
     def test_invalid_settings(self):
-        self.assertIn('仅参数',self.edit(replace_all='false')[1])
-        self.assertIn('仅参数',self.edit(extra=123)[1])
+        self.assertIn('"replace_all": "false"',self.edit(replace_all='false')[0])
+        self.assertIn('"extra": 123',self.edit(extra=123)[0])
 
     def test_fallback(self):
         body,short=self.view('Task',subagent_type='reader',prompt='inspect',extra=['x'])
@@ -170,82 +167,37 @@ class Preview(unittest.TestCase):
 
     def test_noop(self):
         body,short=self.edit(old='five',new='five')
-        self.assertIn('仅参数',short)
+        self.assertNotIn('−',short)
         self.assertNotIn('@@',body)
-
-    def test_control_characters(self):
-        for control in ('\0','\x01','\x1b','\u2066','\u202e','\ufeff','\r','\u200d'):
-            with self.subTest(value=repr(control)),self.assertRaises(m.Blocked):
-                self.view('Bash',command='echo '+control+'other')
 
     def test_unicode(self):
         body,short=self.write('目录/祝福.txt','花开春暖\n')
         self.assertIn('目录/祝福.txt',short)
         self.assertIn('+花开春暖',body)
 
-    def test_credentials_in_context(self):
-        self.file.write_text("password = 'synthetic123'\nfive\n")
-        with self.assertRaises(m.Blocked) as cm:self.edit()
-        self.assertNotIn('synthetic123',str(cm.exception))
-
-    def test_credential_arguments(self):
-        for item in ('export API_KEY=synthetic','header Authorization: Bearer syntheticValue',
-                     'mysql://local:sample@localhost/db','export ACCESS_TOKEN="sensitive"'):
-            with self.assertRaises(m.Blocked) as cm:self.view('Bash',command=item)
-            self.assertNotIn(item,str(cm.exception))
-
-    def test_sensitive_name(self):
-        for name in ('.env','.env.development','.git/config','.netrc','id_ed25519','secrets.yml','foo.pem'):
-            with self.assertRaises(m.Blocked):self.write(name)
-
-    def test_binary(self):
-        for raw in (b'a\x00b',b'\xff'):
-            self.file.write_bytes(raw)
-            with self.assertRaises(m.Blocked):self.write()
+    def test_a_target_without_a_text_diff_shows_the_request(self):
+        os.mkfifo(self.folder/'pipe')
+        for path,raw in (('calc.py',b'a\x00b'),('calc.py',b'\xff'),('calc.py',b'o'*(m._AV_MAX_SOURCE+1)),('pipe',None),('.',None)):
+            if raw is not None:self.file.write_bytes(raw)
+            with self.subTest(path=path,raw=str(raw)[:10]):
+                body,short=self.write(path,'new text\n')
+                self.assertIn('new text',body)
+                self.assertNotIn('@@',body)
+        with patch('builtins.open',side_effect=AssertionError('no server is contacted before the answer')):
+            self.assertIn('new text',self.write('//server/share/a.txt','new text\n')[0])
 
     def test_oversize(self):
-        self.file.write_bytes(b'o'*(m._AV_MAX_SOURCE+1))
-        with self.assertRaises(m.Blocked):self.write()
-        with self.assertRaises(m.Blocked):self.write('b', 'n'*(m._AV_MAX_ARG+1))
+        content='n'*(m._AV_MAX_ARG+1)+'tail'
+        body,brief=self.write('b',content)
+        self.assertNotIn('−',brief)
+        self.assertIn(content,body)
 
-    def test_replacement_bound(self):
-        self.file.write_text('x'*10000)
-        with self.assertRaises(m.Blocked):self.edit(old='x',new='y'*1000,replace_all=True)
-
-    def test_prohibited_path(self):
-        for name in ('../outside',str(self.root/'outside'),'.'):
-            with self.assertRaises(m.Blocked):self.write(name)
-
-    def test_link_target(self):
-        dest=self.folder/'link'
-        dest.symlink_to(self.file)
-        with self.assertRaises(m.Blocked):self.write(str(dest))
-
-    def test_link_parent(self):
-        dest=self.folder/'link'
-        dest.symlink_to(self.root, target_is_directory=True)
-        with self.assertRaises(m.Blocked):self.write('link/test.py')
-
-    def test_hardlink(self):
-        os.link(self.file,self.folder/'hardlink')
-        with self.assertRaises(m.Blocked):self.edit()
-
-    def test_fifo(self):
-        os.mkfifo(self.folder/'pipe')
-        with self.assertRaises(m.Blocked):self.write('pipe')
-
-    def test_swap(self):
-        original=m._av_read
-        def race(root,name,data,pin):
-            result=original(root,name,data,pin)
-            self.file.rename(self.folder/'previous')
-            self.file.write_text('unexpected')
-            return result
-        with patch.object(m,'_av_read',side_effect=race):
-            with self.assertRaises(m.Blocked):self.edit()
-
-    def test_pretty_mismatch(self):
-        with self.assertRaises(m.Blocked):m.approval_view(self.folder,'Bash',dict(command='pwd'),'{}')
-
+    def test_a_target_outside_the_project_is_shown_with_its_full_path(self):
+        outside=self.root/'outside.txt'
+        outside.write_text('before\n')
+        for path in ('../outside.txt',str(outside)):
+            body,short=self.write(path,'after\n')
+            self.assertIn('-before\n+after',body)
+        self.assertIn(str(outside),short)
 
 if __name__=='__main__':unittest.main()
